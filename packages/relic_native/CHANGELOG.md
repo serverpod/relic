@@ -1,3 +1,8 @@
+## Unreleased
+- feat: A WebSocket whose upgrade asks for it with
+  `WebSocketUpgrade.compression` is compressed with permessage-deflate
+  (RFC 7692). zlib 1.3.1 is built into the library
+
 ## 2.0.1
 - fix: The request body takes its type from `relic_core`, and a request
   with no content has no body type
