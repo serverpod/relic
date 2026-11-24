@@ -463,6 +463,16 @@ fn millis(ms: i64) std.Io.Timeout {
     return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
 }
 
+/// The std.Io for what runs outside any runtime: the acceptor's start, the
+/// waiter thread, Dart's threads and the tests. It concurrently runs
+/// nothing, and its futexes are the OS's, so its locks and events work
+/// between threads.
+var threads_io: std.Io.Threaded = .init_single_threaded;
+
+fn threadIo() std.Io {
+    return threads_io.io();
+}
+
 /// The std.Io of the exchange's reactor, for its signals.
 fn ioOf(ex: *const Exchange) std.Io {
     return ex.reactor.rt.io();
@@ -502,10 +512,10 @@ pub const Reactor = struct {
     /// without a wait.
     pending: bool = false,
     waiter: std.Thread = undefined,
-    waiter_arm: zio.os.ResetEvent = .init(),
+    waiter_arm: std.Io.Event = .unset,
     waiter_stop: std.atomic.Value(bool) = .init(false),
     /// Set once the waiter is the thread a wake of the loop reaches.
-    waiter_adopted: zio.os.ResetEvent = .init(),
+    waiter_adopted: std.Io.Event = .unset,
     /// What the waiter waits on, the loop's host handle. Read once on the
     /// reactor's thread: the loop's own read of it takes in backend
     /// state that a tick writes.
@@ -590,7 +600,7 @@ pub const Reactor = struct {
     fn refreshDate(self: *Reactor) void {
         const now = nowMs();
         if (now < self.date_until_ms) return;
-        const wall = @divFloor(@as(i64, @intCast(zio.Timestamp.now(.real).toNanoseconds())), std.time.ns_per_ms);
+        const wall = @divFloor(@as(i64, @intCast(std.Io.Clock.real.now(threadIo()).nanoseconds)), std.time.ns_per_ms);
         formatHttpDate(@divFloor(wall, 1000), &self.date);
         self.date_until_ms = now + 1000 - @mod(wall, 1000);
     }
@@ -763,9 +773,9 @@ fn waiterThread(r: *Reactor) void {
     const loop = &r.rt.main_executor.loop;
     r.poke.adopt();
     loop.adoptWakeThread();
-    r.waiter_adopted.set();
+    r.waiter_adopted.set(threadIo());
     while (true) {
-        r.waiter_arm.wait();
+        r.waiter_arm.waitUncancelable(threadIo());
         r.waiter_arm.reset();
         if (r.waiter_stop.load(.acquire)) return;
         const until = r.waiter_until.load(.acquire);
@@ -816,12 +826,12 @@ pub const Server = struct {
     /// every reactor's hot path.
     loop_group: zio.ev.LoopGroup = .{},
     /// Set once the listener is bound or binding failed.
-    bound: zio.os.ResetEvent = .init(),
+    bound: std.Io.Event = .unset,
     bound_port: std.atomic.Value(u16) = .init(0),
     bind_failed: std.atomic.Value(bool) = .init(false),
     /// Held by attach, detach and dispatch, so a reactor never disappears
     /// under the acceptor. Uncontended on the request path.
-    attach_lock: zio.os.Mutex = .{},
+    attach_lock: std.Io.Mutex = .init,
     attached_count: u32 = 0,
     /// Rotates the start of the least-loaded scan, so ties spread out.
     next_start: u32 = 0,
@@ -850,8 +860,8 @@ pub const Server = struct {
     }
 
     fn connectionsTotal(self: *Server) u32 {
-        self.attach_lock.lock();
-        defer self.attach_lock.unlock();
+        self.attach_lock.lockUncancelable(threadIo());
+        defer self.attach_lock.unlock(threadIo());
         var total: u32 = 0;
         for (self.reactors) |maybe| {
             if (maybe) |r| total += r.connections.load(.monotonic);
@@ -862,8 +872,8 @@ pub const Server = struct {
     /// Hands the socket to the reactor with the fewest connections and
     /// pokes its waiter. Returns false when no reactor is attached.
     fn dispatch(self: *Server, stream: zio.net.Stream) bool {
-        self.attach_lock.lock();
-        defer self.attach_lock.unlock();
+        self.attach_lock.lockUncancelable(threadIo());
+        defer self.attach_lock.unlock(threadIo());
 
         const n: u32 = @intCast(self.reactors.len);
         self.next_start +%= 1;
@@ -897,7 +907,7 @@ pub const Server = struct {
         self.runInner() catch |err| {
             std.log.err("relic_native: {t}", .{err});
             self.bind_failed.store(true, .release);
-            self.bound.set();
+            self.bound.set(threadIo());
         };
     }
 
@@ -917,14 +927,14 @@ pub const Server = struct {
         });
         defer listener.close();
         self.bound_port.store(listener.socket.address.ip.getPort(), .release);
-        self.bound.set();
+        self.bound.set(threadIo());
 
         const max_connections = self.options.max_connections;
         while (!self.stop.load(.acquire)) {
             if (max_connections != 0 and self.connectionsTotal() >= max_connections) {
                 // Full. Leave new connections in the kernel backlog until one
                 // of ours ends.
-                try zio.sleep(.fromMilliseconds(1));
+                try rt.io().sleep(.fromMilliseconds(1), .awake);
                 continue;
             }
             const stream = listener.accept(.{
@@ -938,7 +948,7 @@ pub const Server = struct {
                     // XNU drops it.
                     std.log.warn("relic_native: accept failed with {t}", .{err});
                     _ = accept_shortages.fetchAdd(1, .monotonic);
-                    try zio.sleep(.fromMilliseconds(accept_backoff_ms));
+                    try rt.io().sleep(.fromMilliseconds(accept_backoff_ms), .awake);
                     continue;
                 },
                 else => return err,
@@ -1290,7 +1300,7 @@ fn sweep(r: *Reactor) void {
     defer r.freeSpareBuffersBut(kept_spare_buffers);
     var sweeps: u32 = 0;
     while (r.conns.first != null) {
-        zio.sleep(.fromMilliseconds(interval)) catch return;
+        r.rt.io().sleep(.fromMilliseconds(interval), .awake) catch return;
         sweeps += 1;
         if (sweeps % trim_sweeps == 0) r.trimSpareBuffers(kept_spare_buffers);
         const now = nowMs();
@@ -1324,7 +1334,7 @@ fn deadline(ms: u32) zio.Timeout {
 
 /// A sleep for the tests.
 fn sleepMs(ms: u32) void {
-    zio.os.time.sleep(.fromMilliseconds(ms));
+    threadIo().sleep(.fromMilliseconds(ms), .awake) catch {};
 }
 
 /// One connection's byte streams. HTTP is read from `reader` and written
@@ -3204,7 +3214,7 @@ const default_buffers_gpa = if (builtin.is_test) std.testing.allocator else std.
 /// on Dart's side. They name no server, so every server shares it.
 const dart_bytes = default_gpa;
 
-var registry_lock: zio.os.Mutex = .{};
+var registry_lock: std.Io.Mutex = .init;
 /// One Server per group, shared by the isolates that attach.
 var registry: std.StringHashMapUnmanaged(*Server) = .empty;
 
@@ -3244,7 +3254,7 @@ fn createServer(
         .address = address,
     };
     srv.thread = try std.Thread.spawn(.{}, Server.run, .{srv});
-    srv.bound.wait();
+    srv.bound.waitUncancelable(threadIo());
     if (srv.bind_failed.load(.acquire)) {
         srv.thread.join();
         return error.BindFailed;
@@ -3482,8 +3492,8 @@ export fn relic_server_bind(
 ) ?*Server {
     failure.* = .none;
     const key: ?[]const u8 = if (group) |g| std.mem.span(g) else null;
-    registry_lock.lock();
-    defer registry_lock.unlock();
+    registry_lock.lockUncancelable(threadIo());
+    defer registry_lock.unlock(threadIo());
     if (key) |k| {
         if (registry.get(k)) |existing| {
             if (!std.meta.eql(existing.tls_digest, tlsDigest(pem))) {
@@ -3546,14 +3556,14 @@ fn createReactor(srv: *Server, port: dart.Dart_Port_DL) !*Reactor {
     r.waiter = try std.Thread.spawn(.{}, waiterThread, .{r});
     errdefer {
         r.waiter_stop.store(true, .release);
-        r.waiter_arm.set();
+        r.waiter_arm.set(threadIo());
         r.waiter.join();
     }
     // A wake before the waiter adopted the loop would go to this thread.
-    r.waiter_adopted.wait();
+    r.waiter_adopted.waitUncancelable(threadIo());
 
-    srv.attach_lock.lock();
-    defer srv.attach_lock.unlock();
+    srv.attach_lock.lockUncancelable(threadIo());
+    defer srv.attach_lock.unlock(threadIo());
     for (srv.reactors, 0..) |*slot, i| {
         if (slot.* != null) continue;
         r.slot = @intCast(i);
@@ -3593,8 +3603,8 @@ export fn relic_reactor_stop(r: *Reactor) void {
         }
     }
     const srv = r.server;
-    srv.attach_lock.lock();
-    defer srv.attach_lock.unlock();
+    srv.attach_lock.lockUncancelable(threadIo());
+    defer srv.attach_lock.unlock(threadIo());
     for (srv.reactors) |maybe| {
         const other = maybe orelse continue;
         if (other.accepting.load(.acquire)) return;
@@ -3616,14 +3626,14 @@ fn stopAcceptor(srv: *Server) void {
 export fn relic_reactor_destroy(r: *Reactor) void {
     const srv = r.server;
     {
-        srv.attach_lock.lock();
-        defer srv.attach_lock.unlock();
+        srv.attach_lock.lockUncancelable(threadIo());
+        defer srv.attach_lock.unlock(threadIo());
         srv.reactors[r.slot] = null;
     }
     r.stop = true;
     r.destroying = true;
     r.waiter_stop.store(true, .release);
-    r.waiter_arm.set();
+    r.waiter_arm.set(threadIo());
     r.pokeWaiter();
     r.waiter.join();
     r.poke.deinit();
@@ -3666,15 +3676,15 @@ export fn relic_reactor_destroy(r: *Reactor) void {
     // until its deinit, so the server has to outlive it.
     var last = false;
     {
-        srv.attach_lock.lock();
-        defer srv.attach_lock.unlock();
+        srv.attach_lock.lockUncancelable(threadIo());
+        defer srv.attach_lock.unlock(threadIo());
         srv.attached_count -= 1;
         last = srv.attached_count == 0;
     }
     if (!last) return;
     if (srv.group) |g| {
-        registry_lock.lock();
-        defer registry_lock.unlock();
+        registry_lock.lockUncancelable(threadIo());
+        defer registry_lock.unlock(threadIo());
         _ = registry.remove(g);
         // An empty registry holds no table.
         if (registry.count() == 0) registry.clearAndFree(default_gpa);
@@ -3792,7 +3802,7 @@ export fn relic_reactor_wait(r: *Reactor) void {
     }
     r.waiter_until.store(until, .release);
     r.waiter_armed.store(true, .release);
-    r.waiter_arm.set();
+    r.waiter_arm.set(threadIo());
 }
 
 /// Writes `secs` since the epoch as an IMF-fixdate, `Sun, 06 Nov 1994
@@ -4079,8 +4089,8 @@ export fn relic_free(p: [*]u8, len: usize) void {
 }
 
 export fn relic_server_stats(srv: *Server, out: *Stats) void {
-    srv.attach_lock.lock();
-    defer srv.attach_lock.unlock();
+    srv.attach_lock.lockUncancelable(threadIo());
+    defer srv.attach_lock.unlock(threadIo());
     var first: u32 = no_slot;
     var active: u32 = 0;
     var idle: u32 = 0;
@@ -4145,11 +4155,11 @@ fn testBind(group: ?[*:0]const u8) ?*Server {
 test "registry: the last detach returns without waiting out an accept" {
     const srv = testBind("poke-group") orelse return error.BindFailed;
     const r = relic_reactor_create(srv, 1) orelse return error.CreateFailed;
-    const start = zio.Timestamp.now(.monotonic);
+    const start = std.Io.Clock.awake.now(threadIo());
     relic_reactor_destroy(r);
     // The accept timeout is a second. A poke ends the wait in a few
     // milliseconds, and well under this even on a loaded machine.
-    try std.testing.expect(start.untilNow(.monotonic).toMilliseconds() < 500);
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(threadIo())).toMilliseconds() < 500);
 }
 
 test "registry: a group binds once on port 0 and the last detach stops it" {
