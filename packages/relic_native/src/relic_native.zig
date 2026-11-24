@@ -1323,13 +1323,13 @@ fn sweep(r: *Reactor) void {
 }
 
 /// A per-operation timeout of `ms`, or none for 0.
-fn inactivity(ms: u32) zio.Timeout {
-    return if (ms == 0) .none else .fromMilliseconds(ms);
+fn inactivity(ms: u32) std.Io.Timeout {
+    return if (ms == 0) .none else millis(ms);
 }
 
 /// A deadline `ms` from now, or none for 0.
-fn deadline(ms: u32) zio.Timeout {
-    return if (ms == 0) .none else .{ .deadline = zio.now().addDuration(.fromMilliseconds(ms)) };
+fn deadline(io: std.Io, ms: u32) std.Io.Timeout {
+    return if (ms == 0) .none else millis(ms).toDeadline(io);
 }
 
 /// A sleep for the tests.
@@ -1345,9 +1345,10 @@ fn sleepMs(ms: u32) void {
 /// `reader` and `writer` point into the link, so it must not move after
 /// `init` or `initTls`.
 const Link = struct {
-    stream: zio.net.Stream,
-    socket_reader: zio.net.Stream.Reader,
-    socket_writer: zio.net.Stream.Writer,
+    io: std.Io,
+    socket: std.Io.net.Socket.Handle,
+    socket_reader: SocketReader,
+    socket_writer: SocketWriter,
     reader: *std.Io.Reader,
     writer: *std.Io.Writer,
     secure: ?*Secure = null,
@@ -1378,11 +1379,13 @@ const Link = struct {
         ciphertext_out: [tls.output_buffer_len]u8 = undefined,
     };
 
-    fn init(self: *Link, stream: zio.net.Stream, read_buffer: []u8, write_buffer: []u8) void {
+    fn init(self: *Link, io: std.Io, stream: zio.net.Stream, read_buffer: []u8, write_buffer: []u8) void {
+        const socket = stdSocket(stream);
         self.* = .{
-            .stream = stream,
-            .socket_reader = stream.reader(read_buffer),
-            .socket_writer = stream.writer(write_buffer),
+            .io = io,
+            .socket = socket,
+            .socket_reader = .init(io, socket, read_buffer),
+            .socket_writer = .init(io, socket, write_buffer),
             .reader = undefined,
             .writer = undefined,
         };
@@ -1392,12 +1395,12 @@ const Link = struct {
 
     /// A link whose socket buffers fit TLS records, before the handshake.
     /// Until `handshake`, `reader` and `writer` are the socket's.
-    fn initTls(self: *Link, gpa: std.mem.Allocator, stream: zio.net.Stream) !void {
+    fn initTls(self: *Link, io: std.Io, gpa: std.mem.Allocator, stream: zio.net.Stream) !void {
         const secure = try gpa.create(Secure);
         // Not `secure.* = .{}`, which writes the whole block, the two
         // ciphertext buffers among it, and so takes all its pages.
         secure.conn = null;
-        self.init(stream, &secure.ciphertext_in, &secure.ciphertext_out);
+        self.init(io, stream, &secure.ciphertext_in, &secure.ciphertext_out);
         self.secure = secure;
     }
 
@@ -1531,7 +1534,7 @@ const Link = struct {
         const secure = self.secure orelse return;
         if (notify) {
             if (secure.conn) |*conn| {
-                self.setWriteTimeout(deadline(lingering_close_ms));
+                self.setWriteTimeout(deadline(self.io, lingering_close_ms));
                 conn.close() catch {};
             }
         }
@@ -1545,7 +1548,7 @@ const Link = struct {
         if (self.secure) |secure| {
             if (secure.conn) |*conn| conn.close() catch {};
         }
-        try self.stream.shutdown(.send);
+        try self.shutdown(.send);
     }
 
     /// Why the last read failed, or null when it ended at EOF. The TLS
@@ -1577,12 +1580,147 @@ const Link = struct {
         }
     }
 
-    fn setReadTimeout(self: *Link, timeout: zio.Timeout) void {
-        self.socket_reader.setTimeout(timeout);
+    fn setReadTimeout(self: *Link, timeout: std.Io.Timeout) void {
+        self.socket_reader.timeout = .of(timeout);
     }
 
-    fn setWriteTimeout(self: *Link, timeout: zio.Timeout) void {
-        self.socket_writer.setTimeout(timeout);
+    fn setWriteTimeout(self: *Link, timeout: std.Io.Timeout) void {
+        self.socket_writer.timeout = .of(timeout);
+    }
+
+    fn shutdown(self: *Link, how: std.Io.net.ShutdownHow) std.Io.net.ShutdownError!void {
+        return self.io.vtable.netShutdown(self.io.userdata, self.socket, how);
+    }
+};
+
+/// The std.Io handle of a socket zio accepted.
+fn stdSocket(stream: zio.net.Stream) std.Io.net.Socket.Handle {
+    const handle = stream.socket.handle;
+    return if (@typeInfo(std.Io.net.Socket.Handle) == .pointer) @ptrCast(handle) else handle;
+}
+
+/// A std.Io.Timeout on the monotonic clock, kept in 64-bit fields. Its own
+/// timestamps are i96, whose alignment every struct holding a link would
+/// take on.
+const SocketTimeout = union(enum) {
+    none,
+    duration_ns: i64,
+    deadline_ns: i64,
+
+    fn of(timeout: std.Io.Timeout) SocketTimeout {
+        return switch (timeout) {
+            .none => .none,
+            .duration => |d| blk: {
+                std.debug.assert(d.clock == .awake);
+                break :blk .{ .duration_ns = @intCast(d.raw.nanoseconds) };
+            },
+            .deadline => |d| blk: {
+                std.debug.assert(d.clock == .awake);
+                break :blk .{ .deadline_ns = @intCast(d.raw.nanoseconds) };
+            },
+        };
+    }
+
+    fn get(self: SocketTimeout) std.Io.Timeout {
+        return switch (self) {
+            .none => .none,
+            .duration_ns => |ns| .{ .duration = .{ .raw = .{ .nanoseconds = ns }, .clock = .awake } },
+            .deadline_ns => |ns| .{ .deadline = .{ .raw = .{ .nanoseconds = ns }, .clock = .awake } },
+        };
+    }
+};
+
+/// A socket's reader, as std.Io.net.Stream.Reader, with a timeout on every
+/// read. Records why a read failed.
+const SocketReader = struct {
+    io: std.Io,
+    socket: std.Io.net.Socket.Handle,
+    interface: std.Io.Reader,
+    timeout: SocketTimeout = .none,
+    err: ?(std.Io.Operation.NetRead.Error || std.Io.OperateTimeoutError) = null,
+
+    fn init(io: std.Io, socket: std.Io.net.Socket.Handle, buffer: []u8) SocketReader {
+        return .{
+            .io = io,
+            .socket = socket,
+            .interface = .{
+                .vtable = &.{ .stream = streamImpl, .readVec = readVec },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn streamImpl(io_r: *std.Io.Reader, io_w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const dest = limit.slice(try io_w.writableSliceGreedy(1));
+        var data: [1][]u8 = .{dest};
+        const n = try readVec(io_r, &data);
+        io_w.advance(n);
+        return n;
+    }
+
+    fn readVec(io_r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+        const r: *SocketReader = @fieldParentPtr("interface", io_r);
+        // As many as std.Io.net.Stream.Reader gathers.
+        var vectors: [8][]u8 = undefined;
+        const dest_n, const data_size = try io_r.writableVector(&vectors, data);
+        const result = r.io.operateTimeout(.{ .net_read = .{
+            .socket_handle = r.socket,
+            .data = vectors[0..dest_n],
+        } }, r.timeout.get()) catch |err| {
+            r.err = err;
+            return error.ReadFailed;
+        };
+        const got = result.net_read catch |err| {
+            r.err = err;
+            return error.ReadFailed;
+        };
+        if (got.data_len == 0) return error.EndOfStream;
+        if (got.data_len > data_size) {
+            io_r.end += got.data_len - data_size;
+            return data_size;
+        }
+        return got.data_len;
+    }
+};
+
+/// A socket's writer, as std.Io.net.Stream.Writer, with a timeout on every
+/// write. Records why a write failed.
+const SocketWriter = struct {
+    io: std.Io,
+    socket: std.Io.net.Socket.Handle,
+    interface: std.Io.Writer,
+    timeout: SocketTimeout = .none,
+    err: ?(std.Io.Operation.NetWrite.Error || std.Io.OperateTimeoutError) = null,
+
+    fn init(io: std.Io, socket: std.Io.net.Socket.Handle, buffer: []u8) SocketWriter {
+        return .{
+            .io = io,
+            .socket = socket,
+            .interface = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = buffer,
+            },
+        };
+    }
+
+    fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const w: *SocketWriter = @fieldParentPtr("interface", io_w);
+        const result = w.io.operateTimeout(.{ .net_write = .{
+            .socket_handle = w.socket,
+            .header = io_w.buffered(),
+            .data = data,
+            .splat = splat,
+        } }, w.timeout.get()) catch |err| {
+            w.err = err;
+            return error.WriteFailed;
+        };
+        const n = result.net_write catch |err| {
+            w.err = err;
+            return error.WriteFailed;
+        };
+        return io_w.consume(n);
     }
 };
 
@@ -1596,7 +1734,7 @@ const lingering_close_ms = 1000;
 /// lose what was just written to it from its receive buffer.
 fn lingeringClose(link: *Link) void {
     link.shutdownSend() catch return;
-    link.setReadTimeout(deadline(lingering_close_ms));
+    link.setReadTimeout(deadline(link.io, lingering_close_ms));
     _ = link.socket_reader.interface.discard(.unlimited) catch {};
 }
 
@@ -1622,9 +1760,9 @@ fn openConn(c: *Connection) !void {
         const buffers = try r.takeBuffers();
         errdefer r.giveBuffers(buffers);
         if (r.server.tls_auth != null) {
-            try link.initTls(r.gpa, stream);
+            try link.initTls(r.rt.io(), r.gpa, stream);
         } else {
-            link.init(stream, &buffers.read, &buffers.write);
+            link.init(r.rt.io(), stream, &buffers.read, &buffers.write);
         }
         link.attach(r, conn, buffers);
     }
@@ -2536,7 +2674,7 @@ fn endTakenOver(ex: *Exchange) void {
     ex.reading = false;
     // The read ends as if the peer had nothing more to say. The write side
     // stays open for what is still to go out.
-    link.stream.shutdown(.receive) catch {};
+    link.shutdown(.recv) catch {};
 }
 
 fn writeChunk(w: *std.Io.Writer, data: []const u8, chunked: bool) !void {
