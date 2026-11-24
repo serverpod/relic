@@ -43,13 +43,37 @@ abstract class FunctionAccessor<T extends Object, K, R>
 /// read the same way. [call] gives the value or null, [get] throws when it
 /// is absent, and [tryGet] gives null for a value that does not decode.
 mixin AccessorStateMixin<K, R> {
-  /// Decoded values by accessor, each with the raw it was decoded from.
+  /// Decoded values by accessor, each with the raw it was decoded from, as
+  /// flat triples of accessor, raw and value.
   ///
   /// The raw is the raw value, or whatever else the value was decoded
-  /// from, such as a byte view. Accessors compare by identity, so the
-  /// lookup hashes no header text. A read with another raw for the same
-  /// accessor decodes again and replaces the entry.
-  Map<ReadOnlyAccessor<dynamic, K, R>, _Decoded>? _cache;
+  /// from, such as a byte view. Accessors compare by identity, and a
+  /// message decodes a handful, so a linear scan finds one without
+  /// hashing. A read with another raw for the same accessor decodes again
+  /// and replaces the entry.
+  List<Object>? _cache;
+
+  /// The index of [accessor] in [cache], or -1.
+  static int _indexOf(List<Object> cache, Object accessor) {
+    for (var i = 0; i < cache.length; i += 3) {
+      if (identical(cache[i], accessor)) return i;
+    }
+    return -1;
+  }
+
+  void _put(Object accessor, Object raw, Object value) {
+    final cache = _cache ??= [];
+    final i = _indexOf(cache, accessor);
+    if (i < 0) {
+      cache
+        ..add(accessor)
+        ..add(raw)
+        ..add(value);
+    } else {
+      cache[i + 1] = raw;
+      cache[i + 2] = value;
+    }
+  }
 
   /// The raw value for [key], or null when absent.
   R? lookup(K key);
@@ -82,13 +106,15 @@ mixin AccessorStateMixin<K, R> {
     Object raw,
     T Function() decode,
   ) {
-    final cache = _cache ??= Map.identity();
-    final entry = cache[accessor];
-    if (entry != null && (identical(entry.raw, raw) || entry.raw == raw)) {
-      return entry.value as T;
+    if (_cache case final cache?) {
+      final i = _indexOf(cache, accessor);
+      if (i >= 0) {
+        final cached = cache[i + 1];
+        if (identical(cached, raw) || cached == raw) return cache[i + 2] as T;
+      }
     }
     final value = decode();
-    cache[accessor] = _Decoded(raw, value);
+    _put(accessor, raw, value);
     return value;
   }
 
@@ -109,8 +135,10 @@ mixin AccessorStateMixin<K, R> {
   @protected
   void adoptCache(AccessorStateMixin<K, R> other) {
     final adopted = other._cache;
-    if (adopted == null || adopted.isEmpty) return;
-    (_cache ??= Map.identity()).addAll(adopted);
+    if (adopted == null) return;
+    for (var i = 0; i < adopted.length; i += 3) {
+      _put(adopted[i], adopted[i + 1], adopted[i + 2]);
+    }
   }
 
   /// Records [value] as the decoded form of [raw] for [accessor].
@@ -123,7 +151,7 @@ mixin AccessorStateMixin<K, R> {
     Object raw,
     T value,
   ) {
-    (_cache ??= Map.identity())[accessor] = _Decoded(raw, value);
+    _put(accessor, raw, value);
   }
 }
 
@@ -145,12 +173,4 @@ extension RawEx<K, R> on Map<K, R> {
   /// Throws a [StateError] if the value is missing.
   R get(K key) =>
       this[key] ?? (throw StateError('Missing value for key: $key'));
-}
-
-/// A decoded value and the raw it came from.
-final class _Decoded {
-  final Object raw;
-  final Object value;
-
-  const _Decoded(this.raw, this.value);
 }
