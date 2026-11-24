@@ -382,7 +382,7 @@ const Exchange = struct {
     /// A writer task is writing Dart's output. It ends once none is left.
     writing: bool = false,
     /// Holds the writer task, so the end of the connection can end it.
-    writers: zio.Group = .init,
+    writers: std.Io.Group = .init,
     /// Listed in the reactor's `writers_wanted`.
     writer_wanted: bool = false,
     writer_wanted_node: std.DoublyLinkedList.Node = .{},
@@ -489,7 +489,7 @@ pub const Reactor = struct {
     port: dart.Dart_Port_DL,
     rt: *zio.Runtime,
     /// The connection tasks. Cancelled on destroy.
-    group: zio.Group = .init,
+    group: std.Io.Group = .init,
     /// Sockets from the acceptor thread, spawned at the next tick.
     incoming: Mpsc = undefined,
     /// Exchanges a handler has not seen yet.
@@ -605,7 +605,7 @@ pub const Reactor = struct {
         self.conns.append(&conn.node);
         if (self.sweeping) return;
         self.sweeping = true;
-        self.group.spawn(sweep, .{self}) catch {
+        self.group.concurrent(self.rt.io(), sweep, .{self}) catch {
             self.sweeping = false;
         };
     }
@@ -618,7 +618,7 @@ pub const Reactor = struct {
             const stream = inc.stream;
             self.gpa.destroy(inc);
             resetSpawnStreak(&self.rt.main_executor);
-            self.group.spawn(handleConn, .{ self, stream }) catch {
+            self.group.concurrent(self.rt.io(), handleConn, .{ self, stream }) catch {
                 _ = self.connections.fetchSub(1, .monotonic);
                 stream.close();
                 continue;
@@ -633,7 +633,7 @@ pub const Reactor = struct {
         while (self.resumes.pop()) |node| {
             const c: *Connection = @fieldParentPtr("resume_node", node);
             resetSpawnStreak(&self.rt.main_executor);
-            self.group.spawn(resumeConn, .{c}) catch {
+            self.group.concurrent(self.rt.io(), resumeConn, .{c}) catch {
                 self.resumes.push(node);
                 self.pending = true;
                 return;
@@ -1780,23 +1780,25 @@ fn serveRequests(c: *Connection) !void {
         // flowing while the handler runs and while the response goes out.
         // A handler may pipe the body into its response. The pump holds
         // this frame, so it is stopped before any return.
-        var pump: ?zio.JoinHandle(bool) = null;
-        defer if (pump) |*p| p.cancel();
+        var pump: ?std.Io.Future(bool) = null;
+        defer if (pump) |*p| {
+            _ = p.cancel(ioOf(ex));
+        };
         if (body_reader) |br| {
-            pump = zio.spawn(pumpRequestBody, .{ br, link, ex, content_length }) catch return;
+            pump = ioOf(ex).concurrent(pumpRequestBody, .{ br, link, ex, content_length }) catch return;
         }
         r.ready.push(&ex.node);
 
         try park(link, ex, pump != null);
 
         defer {
-            if (pump) |*p| p.cancel();
+            if (pump) |*p| _ = p.cancel(ioOf(ex));
             if (ex.resp_head) |p| dart_bytes.free(p[0..ex.resp_head_cap]);
             if (ex.resp_body) |p| dart_bytes.free(p[0..@intCast(ex.resp_body_len)]);
             freeChunks(ex.reactor.gpa, &ex.in);
         }
         if (ex.upgraded) {
-            const body_unread = stopPump(&pump);
+            const body_unread = stopPump(ioOf(ex), &pump);
             // What the pump queued is the request body, and no message.
             freeChunks(ex.reactor.gpa, &ex.in);
             ex.in_pending = 0;
@@ -1819,7 +1821,7 @@ fn serveRequests(c: *Connection) !void {
         }
         if (ex.hijacked) {
             // The raw reader takes the socket over from the pump.
-            if (pump) |*p| p.cancel();
+            if (pump) |*p| _ = p.cancel(ioOf(ex));
             pump = null;
             c.phase = .raw;
             break;
@@ -1868,7 +1870,7 @@ fn serveRequests(c: *Connection) !void {
         }
         // The response is out. A pump still waiting on credit has a body
         // Dart did not finish reading.
-        const body_unread = stopPump(&pump);
+        const body_unread = stopPump(ioOf(ex), &pump);
 
         if (!keep_alive or ex.close_after) return;
         // A body Dart did not finish reading is still on the wire. It is
@@ -1891,10 +1893,9 @@ fn takenOver(c: *Connection) error{Parked}!void {
 
 /// Stops the request body pump, if one runs. True when it left part of
 /// the body unread.
-fn stopPump(pump: *?zio.JoinHandle(bool)) bool {
+fn stopPump(io: std.Io, pump: *?std.Io.Future(bool)) bool {
     const p = if (pump.*) |*p| p else return false;
-    p.cancel();
-    const unread = !p.join();
+    const unread = !p.cancel(io);
     pump.* = null;
     return unread;
 }
@@ -2249,7 +2250,7 @@ fn pumpTakenOver(link: *Link, ex: *Exchange, comptime read: fn (*Link, *Exchange
 /// Ends a writer that still runs, and takes the connection off the
 /// reactor's list.
 fn endWriters(ex: *Exchange) void {
-    ex.writers.cancel();
+    ex.writers.cancel(ioOf(ex));
     if (ex.writer_wanted) {
         ex.reactor.writers_wanted.remove(&ex.writer_wanted_node);
         ex.writer_wanted = false;
@@ -2264,9 +2265,10 @@ fn endWriters(ex: *Exchange) void {
 fn writeLast(ex: *Exchange) void {
     if (ex.view.write_failed != 0) return;
     if (!ex.writing and !spawnWriter(ex)) return;
-    zio.beginShield();
-    defer zio.endShield();
-    _ = ex.signals.waitForTimeout(ioOf(ex), Signals.out_written, millis(last_write_wait_ms)) catch {};
+    const io = ioOf(ex);
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    _ = ex.signals.waitForTimeout(io, Signals.out_written, millis(last_write_wait_ms)) catch {};
 }
 
 /// A WebSocket connection. This task reads the peer's frames. A writer
@@ -2480,7 +2482,7 @@ fn spawnWriter(ex: *Exchange) bool {
     const w = ex.writer orelse return false;
     ex.writing = true;
     ex.signals.clear(Signals.out_written);
-    ex.writers.spawn(writeOutput, .{ w, ex }) catch {
+    ex.writers.concurrent(ioOf(ex), writeOutput, .{ w, ex }) catch {
         ex.writing = false;
         writeFailed(ex);
         return false;
@@ -2588,8 +2590,8 @@ fn park(link: *Link, ex: *Exchange, pumping: bool) !void {
     const bits = try ex.signals.waitFor(io, Signals.done | Signals.watch);
     if (bits & Signals.done != 0) return;
     link.setReadTimeout(.none);
-    var watcher: ?zio.JoinHandle(void) = zio.spawn(peerWatcher, .{ link, ex }) catch null;
-    defer if (watcher) |*wt| wt.cancel();
+    var watcher: ?std.Io.Future(void) = io.concurrent(peerWatcher, .{ link, ex }) catch null;
+    defer if (watcher) |*wt| wt.cancel(io);
     _ = try ex.signals.waitFor(io, Signals.done);
 }
 
@@ -3653,7 +3655,7 @@ export fn relic_reactor_destroy(r: *Reactor) void {
             r.drainResumes();
         }
     }
-    r.group.cancel();
+    r.group.cancel(r.rt.io());
     r.freeSpareBuffersBut(0);
     r.rt.deinit();
     r.events.deinit(r.gpa);
