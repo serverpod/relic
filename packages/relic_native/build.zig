@@ -25,6 +25,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .io_uring_single_issuer = false,
         .backend = backend,
+        // Every runtime runs one executor, so its tasks never move between
+        // threads. Windows shares one LoopGroup between the runtimes, which
+        // zio allows only with more than one executor per group.
+        .scheduling = if (target.result.os.tag == .windows) "pinned" else "single_executor",
     });
     const ztls = b.dependency("ztls", .{ .target = target, .optimize = optimize });
 
