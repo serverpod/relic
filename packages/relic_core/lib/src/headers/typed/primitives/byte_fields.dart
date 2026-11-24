@@ -210,6 +210,39 @@ bool isWildcardElement(Uint8List element) =>
 /// The parameter name is matched without regard to case, with OWS allowed
 /// around `;` and `=`. The first parameter named `q` decides.
 double? qualityParameter(Uint8List element, int from) {
+  final start = _qualityStart(element, from);
+  if (start < 0) return null;
+  final parsed = double.tryParse(
+    textOf(element, start, _qualityEnd(element, start)),
+  );
+  // A malformed or out-of-range weight is treated as absent, so the
+  // entry the client listed stays acceptable at the default weight
+  // (RFC 9110 12.4.2, robustness on received headers).
+  if (parsed != null && parsed >= 0 && parsed <= 1) return parsed;
+  return null;
+}
+
+/// [qualityParameter] in thousandths, with no `double` in between for a
+/// weight in the `qvalue` grammar.
+///
+/// -1 when [qualityParameter] gives null, and -2 when its weight is not a
+/// whole number of thousandths.
+int qualityMillis(Uint8List element, int from) {
+  final start = _qualityStart(element, from);
+  if (start < 0) return -1;
+  final end = _qualityEnd(element, start);
+  final millis = _qvalueMillis(element, start, end);
+  if (millis >= 0) return millis;
+  final parsed = double.tryParse(textOf(element, start, end));
+  if (parsed == null || !(parsed >= 0 && parsed <= 1)) return -1;
+  if (parsed.isNegative) return -2;
+  final rounded = (parsed * 1000).round();
+  return rounded / 1000 == parsed ? rounded : -2;
+}
+
+/// The offset where the value of the first `q` parameter in [element]
+/// from [from] on starts, or -1 when there is none.
+int _qualityStart(Uint8List element, int from) {
   final end = element.length;
   while (from <= end) {
     var partEnd = indexOfByte(element, 0x3B, from, end);
@@ -220,20 +253,40 @@ double? qualityParameter(Uint8List element, int from) {
       final nameStart = trimStart(element, from, eq);
       final nameEnd = trimEnd(element, nameStart, eq);
       if (equalsIgnoreAsciiCase(element, nameStart, nameEnd, 'q')) {
-        final valueStart = trimStart(element, eq + 1, partEnd);
-        final parsed = double.tryParse(
-          textOf(element, valueStart, trimEnd(element, valueStart, partEnd)),
-        );
-        // A malformed or out-of-range weight is treated as absent, so the
-        // entry the client listed stays acceptable at the default weight
-        // (RFC 9110 12.4.2, robustness on received headers).
-        if (parsed != null && parsed >= 0 && parsed <= 1) return parsed;
-        return null;
+        return trimStart(element, eq + 1, partEnd);
       }
     }
     from = next;
   }
-  return null;
+  return -1;
+}
+
+/// The trimmed end of the parameter value starting at [start].
+int _qualityEnd(Uint8List element, int start) {
+  var end = indexOfByte(element, 0x3B, start, element.length);
+  if (end < 0) end = element.length;
+  return trimEnd(element, start, end);
+}
+
+/// `bytes[start..end)` as thousandths when it is a `qvalue` (RFC 9110
+/// 12.4.2), else -1.
+int _qvalueMillis(Uint8List bytes, int start, int end) {
+  final length = end - start;
+  if (length < 1 || length > 5) return -1;
+  final whole = bytes[start];
+  if (whole != 0x30 && whole != 0x31) return -1;
+  if (length == 1) return whole == 0x31 ? 1000 : 0;
+  if (bytes[start + 1] != 0x2E) return -1;
+  var millis = 0;
+  var scale = 100;
+  for (var i = start + 2; i < end; i++) {
+    final d = bytes[i] - 0x30;
+    if (d < 0 || d > 9) return -1;
+    millis += d * scale;
+    scale ~/= 10;
+  }
+  if (whole == 0x30) return millis;
+  return millis == 0 ? 1000 : -1;
 }
 
 /// The run of ASCII digits that is all of `bytes[start..end)` as an int,

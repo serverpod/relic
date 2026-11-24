@@ -53,11 +53,20 @@ class LanguageQuality {
   final String language;
 
   /// The quality value (default is 1.0).
-  final double? quality;
+  double? get quality => _quality ?? _millis / 1000;
+
+  /// The quality given as a `double`, or null for a parsed one in [_millis].
+  final double? _quality;
+
+  /// The parsed quality in thousandths.
+  final int _millis;
 
   /// Constructs an instance of [LanguageQuality].
   const LanguageQuality(this.language, [double? quality])
-    : quality = quality ?? 1.0;
+    : _quality = quality ?? 1.0,
+      _millis = 0;
+
+  const LanguageQuality._parsed(this.language, this._millis) : _quality = null;
 
   /// Parses a string value and returns a [LanguageQuality] instance.
   ///
@@ -74,14 +83,19 @@ class LanguageQuality {
     if (language.isEmpty) {
       throw const FormatException('Invalid language');
     }
-    return LanguageQuality(language, qualityParameter(element, semi + 1));
+    final millis = qualityMillis(element, semi + 1);
+    if (millis == -2) {
+      return LanguageQuality(language, qualityParameter(element, semi + 1));
+    }
+    return LanguageQuality._parsed(language, millis < 0 ? 1000 : millis);
   }
 
   /// Encodes this [LanguageQuality] into a string representation suitable for
   /// HTTP headers. The q-value is rendered with at most 3 fractional digits
   /// per RFC 9110 12.4.2.
   String encode() {
-    return quality == 1.0 ? language : '$language;q=${formatQValue(quality!)}';
+    final quality = this.quality!;
+    return quality == 1.0 ? language : '$language;q=${formatQValue(quality)}';
   }
 
   @override
