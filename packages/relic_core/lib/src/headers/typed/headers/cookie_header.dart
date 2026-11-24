@@ -44,7 +44,11 @@ final class CookieHeader {
   /// included, so [getCookies] reports the true count. [getCookie] returns
   /// the first match. Cookie names are case-sensitive per RFC 6265
   /// 4.2.2/5.4, so `Sid` and `sid` stay distinct.
+  // Every index into bytes is checked against length, and a byte indexes
+  // the 256 entries of cookieByteClasses.
+  @pragma('vm:unsafe:no-bounds-checks')
   static CookieHeader _parseBytes(Uint8List bytes) {
+    assert(cookieByteClasses.length == 0x100);
     if (bytes.isEmpty) {
       throw const FormatException('Value cannot be empty');
     }
