@@ -26,6 +26,10 @@ final class ByteHeaderStore extends HeaderStore implements ByteHeaderSource {
   /// id -1 runs from its offset to the colon.
   final Int32List slots;
 
+  /// The buffer of [bytes], read once: every read of `bytes.buffer`
+  /// allocates.
+  late final ByteBuffer _buffer = bytes.buffer;
+
   List<HeaderName?>? _fieldNames;
   List<String?>? _fieldValues;
   List<Uint8List?>? _fieldRaw;
@@ -136,11 +140,9 @@ final class ByteHeaderStore extends HeaderStore implements ByteHeaderSource {
   Uint8List _rawAt(int i) {
     final raws = _fieldRaw ??= List.filled(fieldCount, null);
     if (raws[i] case final raw?) return raw;
-    final offset = slots[i * 4 + 2];
-    return raws[i] = Uint8List.sublistView(
-      bytes,
-      offset,
-      offset + slots[i * 4 + 3],
+    return raws[i] = _buffer.asUint8List(
+      bytes.offsetInBytes + slots[i * 4 + 2],
+      slots[i * 4 + 3],
     );
   }
 
