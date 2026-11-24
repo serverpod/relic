@@ -697,19 +697,19 @@ base mixin _StoreReads on HeaderStore, HeaderValues {
           case BytesHeaderCodec<T>(:final decodeBytes):
             final bytes = store.rawValue(accessor.key);
             if (bytes == null) return null;
-            return decodeCached(
-              accessor,
-              bytes,
-              () => accessor.decodeBytes(decodeBytes, bytes),
-            );
+            final cached = cachedFor(accessor, bytes);
+            if (cached != null) return cached;
+            final value = accessor.decodeBytes(decodeBytes, bytes);
+            prime(accessor, bytes, value);
+            return value;
           case FieldsHeaderCodec<T>(:final decodeFields):
             final fields = store.rawValues(accessor.key);
             if (fields.isEmpty) return null;
-            return decodeCached(
-              accessor,
-              fields,
-              () => accessor.decodeFields(decodeFields, fields),
-            );
+            final cached = cachedFor(accessor, fields);
+            if (cached != null) return cached;
+            final value = accessor.decodeFields(decodeFields, fields);
+            prime(accessor, fields, value);
+            return value;
           case SingleHeaderCodec<T>() || MultiHeaderCodec<T>():
             break;
         }
@@ -719,7 +719,11 @@ base mixin _StoreReads on HeaderStore, HeaderValues {
         // builds no list of every value for the name.
         final first = _store.value(accessor.key);
         if (first == null) return null;
-        return decodeCached(accessor, first, () => accessor.decode([first]));
+        final cached = cachedFor(accessor, first);
+        if (cached != null) return cached;
+        final value = accessor.decode([first]);
+        prime(accessor, first, value);
+        return value;
       }
     }
     return super.call(accessor);
