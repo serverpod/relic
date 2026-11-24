@@ -13,15 +13,21 @@ final class CookieHeader {
   static List<String> __encode(CookieHeader value) => [value._encode()];
 
   /// The list of cookies.
-  final List<Cookie> cookies;
+  List<Cookie> get cookies => _cookies ??= _collect(_bytes!);
+
+  List<Cookie>? _cookies;
+
+  /// The wire bytes of a parsed header, scanned again for its cookies.
+  final Uint8List? _bytes;
 
   /// Constructs a [CookieHeader] instance with the specified cookies.
   CookieHeader.cookies(List<Cookie> cookies)
     : assert(cookies.isNotEmpty),
-      cookies = List.unmodifiable(cookies);
+      _cookies = List.unmodifiable(cookies),
+      _bytes = null;
 
-  /// Takes [cookies], a list the parser built, as its own.
-  const CookieHeader._(this.cookies);
+  /// Keeps [_bytes], which hold at least one cookie, to scan on demand.
+  CookieHeader._(this._bytes);
 
   /// Parses the Cookie header value and returns a [CookieHeader] instance.
   ///
@@ -44,100 +50,40 @@ final class CookieHeader {
   /// included, so [getCookies] reports the true count. [getCookie] returns
   /// the first match. Cookie names are case-sensitive per RFC 6265
   /// 4.2.2/5.4, so `Sid` and `sid` stay distinct.
-  // Every index into bytes is checked against length, and a byte indexes
-  // the 256 entries of cookieByteClasses.
-  @pragma('vm:unsafe:no-bounds-checks')
   static CookieHeader _parseBytes(Uint8List bytes) {
-    assert(cookieByteClasses.length == 0x100);
     if (bytes.isEmpty) {
       throw const FormatException('Value cannot be empty');
     }
-    final cookies = <Cookie>[];
-    final classes = cookieByteClasses;
-    final length = bytes.length;
-    var i = 0;
-    // One pass per segment: the name up to `=`, then the value up to `;`,
-    // each byte classified once. The segment is a cookie when the name is
-    // one run of name characters and the value one run of cookie-octets,
-    // inside one pair of double quotes or not, whitespace around both
-    // trimmed as `String.trim` trims it.
-    while (i <= length) {
-      while (i < length && classes[bytes[i]] & cookieWhitespace != 0) {
-        i++;
-      }
-      final nameStart = i;
-      // A run of name characters needs no check but its end.
-      while (i < length && classes[bytes[i]] & cookieNameChar != 0) {
-        i++;
-      }
-      var nameEnd = i;
-      var ok = true;
-      var b = 0;
-      while (i < length) {
-        b = bytes[i];
-        if (b == 0x3D || b == 0x3B) break;
-        final c = classes[b];
-        if (c & cookieNameChar != 0) {
-          if (nameEnd != i && nameEnd != nameStart) ok = false;
-          nameEnd = i + 1;
-        } else if (c & cookieWhitespace == 0) {
-          ok = false;
-        }
-        i++;
-      }
-      if (i == length || b == 0x3B) {
-        // No `=`: not a cookie.
-        i++;
-        continue;
-      }
-      i++;
-      while (i < length && classes[bytes[i]] & cookieWhitespace != 0) {
-        i++;
-      }
-      final valueStart = i;
-      // Likewise a run of cookie-octets.
-      while (i < length && classes[bytes[i]] & cookieOctet != 0) {
-        i++;
-      }
-      var valueEnd = i;
-      var quotes = 0;
-      var lastQuote = -1;
-      while (i < length) {
-        b = bytes[i];
-        if (b == 0x3B) break;
-        final c = classes[b];
-        if (c & cookieWhitespace != 0) {
-          i++;
-          continue;
-        }
-        if (valueEnd != i && valueEnd != valueStart) ok = false;
-        if (b == 0x22) {
-          if (quotes == 0 && i != valueStart) ok = false;
-          quotes++;
-          lastQuote = i;
-        } else if (c & cookieOctet == 0) {
-          ok = false;
-        }
-        valueEnd = i + 1;
-        i++;
-      }
-      i++;
-      if (quotes != 0 && (quotes != 2 || lastQuote != valueEnd - 1)) {
-        ok = false;
-      }
-      if (ok && nameEnd > nameStart) {
-        cookies.add(
-          Cookie._(
-            String.fromCharCodes(bytes, nameStart, nameEnd),
-            String.fromCharCodes(bytes, valueStart, valueEnd),
-          ),
-        );
-      }
-    }
-    if (cookies.isEmpty) {
+    if (!_CookieScanner(bytes).next()) {
       throw const FormatException('No valid cookies in Cookie header');
     }
-    return CookieHeader._(cookies);
+    return CookieHeader._(bytes);
+  }
+
+  /// Every cookie in [bytes], in order.
+  static List<Cookie> _collect(Uint8List bytes) {
+    final cookies = <Cookie>[];
+    final scanner = _CookieScanner(bytes);
+    while (scanner.next()) {
+      cookies.add(Cookie._(scanner.name, scanner.value));
+    }
+    return cookies;
+  }
+
+  /// Returns the value of the first cookie named [name], or `null` if
+  /// absent.
+  ///
+  /// The same as `getCookie(name)?.value`. On a parsed header it reads the
+  /// wire bytes and builds only the value, not a [Cookie] for each cookie
+  /// in the header.
+  String? valueOf(String name) {
+    final bytes = _bytes;
+    if (bytes == null || _cookies != null) return getCookie(name)?.value;
+    final scanner = _CookieScanner(bytes);
+    while (scanner.next()) {
+      if (scanner.isNamed(name)) return scanner.value;
+    }
+    return null;
   }
 
   /// Returns the first cookie named [name], or `null` if absent.
@@ -217,5 +163,121 @@ class Cookie {
   @override
   String toString() {
     return 'Cookie(name: $name, value: $value)';
+  }
+}
+
+/// Walks the well-formed cookies of a Cookie header's wire bytes, skipping
+/// malformed segments.
+final class _CookieScanner {
+  final Uint8List _bytes;
+  int _i = 0;
+  int _nameStart = 0;
+  int _nameEnd = 0;
+  int _valueStart = 0;
+  int _valueEnd = 0;
+
+  _CookieScanner(this._bytes);
+
+  /// The name of the current cookie.
+  String get name => String.fromCharCodes(_bytes, _nameStart, _nameEnd);
+
+  /// The value of the current cookie.
+  String get value => String.fromCharCodes(_bytes, _valueStart, _valueEnd);
+
+  /// Whether the current cookie is named [name].
+  bool isNamed(String name) {
+    if (_nameEnd - _nameStart != name.length) return false;
+    for (var j = 0; j < name.length; j++) {
+      if (_bytes[_nameStart + j] != name.codeUnitAt(j)) return false;
+    }
+    return true;
+  }
+
+  /// Moves to the next well-formed cookie, or returns false at the end.
+  // Every index into bytes is checked against length, and a byte indexes
+  // the 256 entries of cookieByteClasses.
+  @pragma('vm:unsafe:no-bounds-checks')
+  @pragma('vm:prefer-inline')
+  bool next() {
+    assert(cookieByteClasses.length == 0x100);
+    final bytes = _bytes;
+    final classes = cookieByteClasses;
+    final length = bytes.length;
+    var i = _i;
+    while (i <= length) {
+      while (i < length && classes[bytes[i]] & cookieWhitespace != 0) {
+        i++;
+      }
+      final nameStart = i;
+      // A run of name characters needs no check but its end.
+      while (i < length && classes[bytes[i]] & cookieNameChar != 0) {
+        i++;
+      }
+      var nameEnd = i;
+      var ok = true;
+      var b = 0;
+      while (i < length) {
+        b = bytes[i];
+        if (b == 0x3D || b == 0x3B) break;
+        final c = classes[b];
+        if (c & cookieNameChar != 0) {
+          if (nameEnd != i && nameEnd != nameStart) ok = false;
+          nameEnd = i + 1;
+        } else if (c & cookieWhitespace == 0) {
+          ok = false;
+        }
+        i++;
+      }
+      if (i == length || b == 0x3B) {
+        // No `=`: not a cookie.
+        i++;
+        continue;
+      }
+      i++;
+      while (i < length && classes[bytes[i]] & cookieWhitespace != 0) {
+        i++;
+      }
+      final valueStart = i;
+      // Likewise a run of cookie-octets.
+      while (i < length && classes[bytes[i]] & cookieOctet != 0) {
+        i++;
+      }
+      var valueEnd = i;
+      var quotes = 0;
+      var lastQuote = -1;
+      while (i < length) {
+        b = bytes[i];
+        if (b == 0x3B) break;
+        final c = classes[b];
+        if (c & cookieWhitespace != 0) {
+          i++;
+          continue;
+        }
+        if (valueEnd != i && valueEnd != valueStart) ok = false;
+        if (b == 0x22) {
+          if (quotes == 0 && i != valueStart) ok = false;
+          quotes++;
+          lastQuote = i;
+        } else if (c & cookieOctet == 0) {
+          ok = false;
+        }
+        valueEnd = i + 1;
+        i++;
+      }
+      i++;
+      if (quotes != 0 && (quotes != 2 || lastQuote != valueEnd - 1)) {
+        ok = false;
+      }
+      if (ok && nameEnd > nameStart) {
+        _i = i;
+        _nameStart = nameStart;
+        _nameEnd = nameEnd;
+        _valueStart = valueStart;
+        _valueEnd = valueEnd;
+        return true;
+      }
+    }
+    _i = i;
+    return false;
   }
 }
