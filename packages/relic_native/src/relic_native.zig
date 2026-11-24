@@ -2729,19 +2729,37 @@ const HeadScan = struct {
     /// and holds every byte an earlier call looked at. Returns the head's
     /// length once its empty line is in, and null while it is not.
     fn feed(scan: *HeadScan, bytes: []const u8) ParseHeadError!?usize {
-        const Bytes16 = @Vector(16, u8);
+        // The state lives in locals while the loops run, which keeps it in
+        // registers, as the stores into `lines` could alias `scan`.
+        var count = scan.count;
+        var line_start = scan.line_start;
+        var colon = scan.colon;
+        var after_cr = scan.after_cr;
         var i = scan.pos;
+        defer {
+            scan.count = count;
+            scan.line_start = line_start;
+            scan.colon = colon;
+            scan.after_cr = after_cr;
+            scan.pos = i;
+        }
+        const Bytes16 = @Vector(16, u8);
         while (i + 16 <= bytes.len) : (i += 16) {
             const block: Bytes16 = bytes[i..][0..16].*;
-            const low: u16 = @bitCast(block < @as(Bytes16, @splat(' ')));
-            const tab: u16 = @bitCast(block == @as(Bytes16, @splat('\t')));
+            const ctl: u16 = @bitCast(@min(block, @as(Bytes16, @splat(' ' - 1))) == block);
             const del: u16 = @bitCast(block == @as(Bytes16, @splat(0x7f)));
+            const col: u16 = @bitCast(block == @as(Bytes16, @splat(':')));
+            const wanted_col = if (colon == Line.no_colon) col else 0;
+            if (ctl | del | wanted_col == 0) {
+                if (after_cr) return error.MalformedHead;
+                continue;
+            }
+            const tab: u16 = @bitCast(block == @as(Bytes16, @splat('\t')));
             const cr: u16 = @bitCast(block == @as(Bytes16, @splat('\r')));
             const lf: u16 = @bitCast(block == @as(Bytes16, @splat('\n')));
-            const col: u16 = @bitCast(block == @as(Bytes16, @splat(':')));
             // Bit i of cr wants bit i + 1 of lf, and only those.
-            const unpaired = ((cr << 1) | @as(u16, @intFromBool(scan.after_cr))) ^ lf;
-            const bad = del | (low & ~tab & ~(cr | lf)) | unpaired;
+            const unpaired = ((cr << 1) | @as(u16, @intFromBool(after_cr))) ^ lf;
+            const bad = del | (ctl & ~tab & ~(cr | lf)) | unpaired;
             // Only the bytes up to the first bad one count, and only if
             // the head ends before it.
             const before_bad: u16 = @truncate((@as(u17, 1) << @ctz(bad)) - 1);
@@ -2750,41 +2768,46 @@ const HeadScan = struct {
                 const bit: u4 = @intCast(@ctz(events));
                 const at: u32 = @intCast(i + bit);
                 if (lf >> bit & 1 != 0) {
-                    if (try scan.endLine(at)) return at + 1;
-                } else if (scan.colon == Line.no_colon) {
-                    scan.colon = at;
+                    if (try scan.endLine(&count, &line_start, &colon, at)) {
+                        i = at + 1;
+                        return i;
+                    }
+                } else if (colon == Line.no_colon) {
+                    colon = at;
                 }
             }
             if (bad != 0) return error.MalformedHead;
-            scan.after_cr = cr >> 15 != 0;
+            after_cr = cr >> 15 != 0;
         }
         while (i < bytes.len) : (i += 1) {
             const c = bytes[i];
             const is_cr = c == '\r';
             const is_lf = c == '\n';
             if (c == 0x7f or (c < ' ' and c != '\t' and !is_cr and !is_lf)) return error.MalformedHead;
-            if (scan.after_cr != is_lf) return error.MalformedHead;
-            scan.after_cr = is_cr;
+            if (after_cr != is_lf) return error.MalformedHead;
+            after_cr = is_cr;
             if (is_lf) {
-                if (try scan.endLine(@intCast(i))) return i + 1;
-            } else if (c == ':' and scan.colon == Line.no_colon) {
-                scan.colon = @intCast(i);
+                if (try scan.endLine(&count, &line_start, &colon, @intCast(i))) {
+                    i += 1;
+                    return i;
+                }
+            } else if (c == ':' and colon == Line.no_colon) {
+                colon = @intCast(i);
             }
         }
-        scan.pos = i;
         return null;
     }
 
     /// Records the line the LF at `at` ends. True when it is the empty
     /// line that ends the head.
-    fn endLine(scan: *HeadScan, at: u32) ParseHeadError!bool {
-        if (scan.count == scan.lines.len) return error.TooManyHeaders;
-        const line: Line = .{ .start = scan.line_start, .colon = scan.colon, .end = at - 1 };
-        scan.lines[scan.count] = line;
-        scan.count += 1;
-        scan.line_start = at + 1;
-        scan.colon = Line.no_colon;
-        return line.start == line.end and scan.count > scan.leading;
+    inline fn endLine(scan: *const HeadScan, count: *usize, line_start: *u32, colon: *u32, at: u32) ParseHeadError!bool {
+        if (count.* == scan.lines.len) return error.TooManyHeaders;
+        const line: Line = .{ .start = line_start.*, .colon = colon.*, .end = at - 1 };
+        scan.lines[count.*] = line;
+        count.* += 1;
+        line_start.* = at + 1;
+        colon.* = Line.no_colon;
+        return line.start == line.end and count.* > scan.leading;
     }
 };
 
@@ -5606,6 +5629,14 @@ test "head: scanHead splits lines at CR LF and takes HTAB, nothing else below sp
     try std.testing.expectError(error.MalformedHead, scanHead("a\r", &lines));
     var two: [2]Line = undefined;
     try std.testing.expectError(error.TooManyHeaders, scanHead("a\r\nb\r\nc\r\n", &two));
+}
+
+test "head: scanHead skips blocks without a byte to look at but keeps their colons and a CR before them" {
+    var lines: [8]Line = undefined;
+    const head = "GET / HTTP/1.1\r\n" ++ "X-Long-Name-Abc:" ++ " v:w:x:y:z:abcde" ++ "\r\n\r\n";
+    try std.testing.expectEqual(@as(usize, 3), try scanHead(head, &lines));
+    try std.testing.expectEqual(Line{ .start = 16, .colon = 31, .end = 48 }, lines[1]);
+    try std.testing.expectError(error.MalformedHead, scanHead("0123456789abcde\r0123456789abcdef\n", &lines));
 }
 
 test "head: HeadScan ends the head at its empty line and leaves what follows unread" {
