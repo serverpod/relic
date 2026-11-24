@@ -7,8 +7,8 @@
         // zio with Executor.tick, Loop.adoptThread, io_uring_single_issuer,
         // ip6_only on a listener, until they are upstream.
         .zio = .{
-            .url = "git+https://github.com/nielsenko/zio#db810c0523d938503a621c1cfee713a53b559b2a",
-            .hash = "zio-0.20.1-xHbVVLvFMADd-xDiaz9rZro-4lo9S4jexMFZKKQnDeuY",
+            .url = "git+https://github.com/nielsenko/zio#04d15e2b9b1b6766cf112ae2835ce0d8e8e3389b",
+            .hash = "zio-0.20.1-xHbVVEXtMQCaK3eeQhHe6pQI6kZxWR5S_Wtic4dh_IVx",
         },
         // lalinsky's ztls, the TLS protocol in Zig on AWS-LC's libcrypto.
         .ztls = .{
