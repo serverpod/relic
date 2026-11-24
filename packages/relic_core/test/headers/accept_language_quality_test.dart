@@ -58,4 +58,20 @@ void main() {
     expect(parsed, built);
     expect(parsed.hashCode, built.hashCode);
   });
+
+  test('Given a language in upper case, when parsed, '
+      'then the language is the lower-case text', () {
+    final parsed = AcceptLanguageHeader.parse(['EN-US;q=0.5']).languages;
+    expect(parsed.single.language, 'en-us');
+  });
+
+  test('Given several languages, when parsed, '
+      'then each language is the text of its element', () {
+    final parsed = AcceptLanguageHeader.parse(['da, en-GB;q=0.8 , fr']);
+    expect(parsed.languages.map((l) => l.language), ['da', 'en-gb', 'fr']);
+  });
+
+  test('Given an empty language, when parsed, then it throws', () {
+    expect(() => AcceptLanguageHeader.parse([';q=0.5']), throwsFormatException);
+  });
 }

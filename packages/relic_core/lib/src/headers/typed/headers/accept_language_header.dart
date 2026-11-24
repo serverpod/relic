@@ -50,7 +50,14 @@ final class AcceptLanguageHeader extends WildcardListHeader<LanguageQuality> {
 /// A class representing a language with an optional quality value.
 class LanguageQuality {
   /// The language value.
-  final String language;
+  String get language => _language ?? lowerTextOf(_element!, 0, _end);
+
+  /// The language given as text, or null for a parsed one in [_element].
+  final String? _language;
+
+  /// The wire bytes of a parsed element, its language ending at [_end].
+  final Uint8List? _element;
+  final int _end;
 
   /// The quality value (default is 1.0).
   double? get quality => _quality ?? _millis / 1000;
@@ -62,11 +69,16 @@ class LanguageQuality {
   final int _millis;
 
   /// Constructs an instance of [LanguageQuality].
-  const LanguageQuality(this.language, [double? quality])
-    : _quality = quality ?? 1.0,
+  const LanguageQuality(String language, [double? quality])
+    : _language = language,
+      _element = null,
+      _end = 0,
+      _quality = quality ?? 1.0,
       _millis = 0;
 
-  const LanguageQuality._parsed(this.language, this._millis) : _quality = null;
+  const LanguageQuality._parsed(this._element, this._end, this._millis)
+    : _language = null,
+      _quality = null;
 
   /// Parses a string value and returns a [LanguageQuality] instance.
   ///
@@ -79,15 +91,18 @@ class LanguageQuality {
   static LanguageQuality _parseBytes(Uint8List element) {
     var semi = indexOfByte(element, 0x3B);
     if (semi < 0) semi = element.length;
-    final language = lowerTextOf(element, 0, trimEnd(element, 0, semi));
-    if (language.isEmpty) {
+    final end = trimEnd(element, 0, semi);
+    if (end == 0) {
       throw const FormatException('Invalid language');
     }
     final millis = qualityMillis(element, semi + 1);
     if (millis == -2) {
-      return LanguageQuality(language, qualityParameter(element, semi + 1));
+      return LanguageQuality(
+        lowerTextOf(element, 0, end),
+        qualityParameter(element, semi + 1),
+      );
     }
-    return LanguageQuality._parsed(language, millis < 0 ? 1000 : millis);
+    return LanguageQuality._parsed(element, end, millis < 0 ? 1000 : millis);
   }
 
   /// Encodes this [LanguageQuality] into a string representation suitable for
