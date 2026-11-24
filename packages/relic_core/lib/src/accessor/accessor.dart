@@ -95,7 +95,28 @@ mixin AccessorStateMixin<K, R> {
   T? call<T extends Object>(ReadOnlyAccessor<T, K, R> accessor) {
     final rawValue = lookup(accessor.key);
     if (rawValue == null) return null;
-    return decodeCached(accessor, rawValue, () => accessor.decode(rawValue));
+    final cached = cachedFor(accessor, rawValue);
+    if (cached != null) return cached;
+    final value = accessor.decode(rawValue);
+    _put(accessor, rawValue, value);
+    return value;
+  }
+
+  /// The value decoded for [accessor] from [raw], or null when there is
+  /// none.
+  @protected
+  T? cachedFor<T extends Object>(
+    ReadOnlyAccessor<T, K, R> accessor,
+    Object raw,
+  ) {
+    if (_cache case final cache?) {
+      final i = _indexOf(cache, accessor);
+      if (i >= 0) {
+        final cached = cache[i + 1];
+        if (identical(cached, raw) || cached == raw) return cache[i + 2] as T;
+      }
+    }
+    return null;
   }
 
   /// The value [decode] produces for [accessor] from [raw], decoded once
@@ -106,13 +127,8 @@ mixin AccessorStateMixin<K, R> {
     Object raw,
     T Function() decode,
   ) {
-    if (_cache case final cache?) {
-      final i = _indexOf(cache, accessor);
-      if (i >= 0) {
-        final cached = cache[i + 1];
-        if (identical(cached, raw) || cached == raw) return cache[i + 2] as T;
-      }
-    }
+    final cached = cachedFor(accessor, raw);
+    if (cached != null) return cached;
     final value = decode();
     _put(accessor, raw, value);
     return value;
