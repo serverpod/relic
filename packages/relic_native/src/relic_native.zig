@@ -349,29 +349,19 @@ const Exchange = struct {
     /// A WebSocket message over this many bytes closes the connection
     /// with 1009.
     ws_max_message: u32 = 0,
-    /// What Dart has said about the exchange while the task is parked:
-    /// that it answered, aborted or hijacked, or that a handler asks for
-    /// `cancelled`, after which the task watches the socket for EOF.
-    answer: Answer = .{},
+    /// The exchange's events, which its tasks wait on. See Signals.
+    signals: Signals = .{},
     /// Outbound chunks. A streamed body sets `out_ready` after every push.
     /// On a WebSocket or a raw connection, a push from Dart lists the
     /// exchange for a writer, which the next tick starts. A frame the
     /// connection task queues starts one at once.
     out: Fifo = .{},
-    out_ready: zio.Event = .init,
     /// Inbound chunks for Dart, which sets `credit` after it takes one.
     in: Fifo = .{},
     in_pending: u32 = 0,
-    credit: zio.Event = .init,
-    /// The hijacked or WebSocket connection is over. Dart closed its sink
-    /// or aborted, or the close handshake finished.
-    closed: zio.Event = .init,
     /// Dart closed the sink of a hijacked connection. From then on the
     /// only event Dart gets is the last one, once the connection is gone.
     sink_closed: bool = false,
-    /// The peer has nothing more to say on a WebSocket. Its close frame
-    /// arrived, the connection ended, or it broke the protocol.
-    peer_close: zio.Event = .init,
     /// A close frame is queued or written on a WebSocket. After it the
     /// task hands Dart no message and answers no ping.
     ws_close_sent: bool = false,
@@ -391,10 +381,6 @@ const Exchange = struct {
     ws_message_opcode: ?WsOpcode = null,
     /// A writer task is writing Dart's output. It ends once none is left.
     writing: bool = false,
-    /// Set when a writer ends, whether it wrote everything or a write
-    /// failed, and by wsWriter once its close frame is out. The end of
-    /// the connection waits on it.
-    out_written: zio.Event = .init,
     /// Holds the writer task, so the end of the connection can end it.
     writers: zio.Group = .init,
     /// Listed in the reactor's `writers_wanted`.
@@ -406,34 +392,81 @@ const Exchange = struct {
     }
 };
 
-/// Bits Dart sets on a parked exchange, never clears. The task waits on
-/// the word with std.Io's futex, so the wait needs nothing of zio.
-const Answer = struct {
+/// An exchange's events as bits of one word, which its tasks wait on
+/// with std.Io's futex, so a wait needs nothing of zio. Several tasks can
+/// wait on one exchange, so a set wakes them all and each looks for its
+/// own bits.
+const Signals = struct {
     bits: std.atomic.Value(u32) = .init(0),
 
-    const done: u32 = 1;
-    const watch: u32 = 2;
+    /// Dart answered, aborted or hijacked. Never cleared.
+    const done: u32 = 1 << 0;
+    /// A handler asks for `cancelled`. The parked task then watches the
+    /// socket for EOF.
+    const watch: u32 = 1 << 1;
+    /// Dart pushed an outbound chunk.
+    const out_ready: u32 = 1 << 2;
+    /// Dart took an inbound chunk, so the task may read one more ahead.
+    const credit: u32 = 1 << 3;
+    /// The hijacked or WebSocket connection is over. Dart closed its sink
+    /// or aborted, or the close handshake finished.
+    const closed: u32 = 1 << 4;
+    /// The peer has nothing more to say on a WebSocket. Its close frame
+    /// arrived, the connection ended, or it broke the protocol.
+    const peer_close: u32 = 1 << 5;
+    /// A writer ended, whether it wrote everything or a write failed, or
+    /// wsWriter's close frame is out. The end of the connection waits on
+    /// it.
+    const out_written: u32 = 1 << 6;
 
-    /// Sets `bit` and wakes the task. The wake reads only the address, so
-    /// a task that already resumed and left its frame is no hazard.
-    fn post(self: *Answer, io: std.Io, bit: u32) void {
-        _ = self.bits.fetchOr(bit, .release);
-        io.futexWake(u32, &self.bits.raw, 1);
+    /// Sets `bits` and wakes every waiter. The wake reads only the
+    /// address, so a task that already resumed and left its frame is no
+    /// hazard.
+    fn set(self: *Signals, io: std.Io, bits: u32) void {
+        _ = self.bits.fetchOr(bits, .release);
+        io.futexWake(u32, &self.bits.raw, std.math.maxInt(u32));
     }
 
-    fn isSet(self: *const Answer, bit: u32) bool {
+    fn clear(self: *Signals, bits: u32) void {
+        _ = self.bits.fetchAnd(~bits, .release);
+    }
+
+    fn isSet(self: *const Signals, bit: u32) bool {
         return self.bits.load(.acquire) & bit != 0;
     }
 
     /// Waits until one of the bits in `mask` is set and returns the word.
-    fn waitFor(self: *Answer, io: std.Io, mask: u32) std.Io.Cancelable!u32 {
+    fn waitFor(self: *Signals, io: std.Io, mask: u32) std.Io.Cancelable!u32 {
         while (true) {
             const bits = self.bits.load(.acquire);
             if (bits & mask != 0) return bits;
             try io.futexWait(u32, &self.bits.raw, bits);
         }
     }
+
+    /// waitFor, but gives up with error.Timeout once `timeout` passes.
+    fn waitForTimeout(self: *Signals, io: std.Io, mask: u32, timeout: std.Io.Timeout) (std.Io.Cancelable || error{Timeout})!u32 {
+        const until = timeout.toDeadline(io);
+        while (true) {
+            const bits = self.bits.load(.acquire);
+            if (bits & mask != 0) return bits;
+            if (until.toDurationFromNow(io)) |left| {
+                if (left.raw.nanoseconds <= 0) return error.Timeout;
+            }
+            try io.futexWaitTimeout(u32, &self.bits.raw, bits, until);
+        }
+    }
 };
+
+/// A timeout of `ms` milliseconds on the monotonic clock.
+fn millis(ms: i64) std.Io.Timeout {
+    return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
+}
+
+/// The std.Io of the exchange's reactor, for its signals.
+fn ioOf(ex: *const Exchange) std.Io {
+    return ex.reactor.rt.io();
+}
 
 /// Tells Dart something happened to a parked exchange. Dart drains the
 /// list after every tick with relic_reactor_events. The address is all
@@ -1896,7 +1929,7 @@ fn pumpRequestBody(br: *std.Io.Reader, link: *Link, ex: *Exchange, content_lengt
     const gpa = ex.reactor.gpa;
     var remaining: ?u64 = content_length;
     while (true) {
-        if (!waitCredit(ex, &ex.closed)) return false;
+        if (!waitCredit(ex)) return false;
         const chunk = gpa.create(Chunk) catch return false;
         const buf = dart_bytes.alloc(u8, in_chunk_size) catch {
             gpa.destroy(chunk);
@@ -1945,15 +1978,13 @@ fn pumpRequestBody(br: *std.Io.Reader, link: *Link, ex: *Exchange, content_lengt
     }
 }
 
-/// Waits until Dart has taken enough inbound chunks for another, or
-/// `stop` is set. False on the stop.
-fn waitCredit(ex: *Exchange, stop: *zio.Event) bool {
+/// Waits until Dart has taken enough inbound chunks for another, or the
+/// connection is closed. False on the close.
+fn waitCredit(ex: *Exchange) bool {
     while (ex.in_pending >= in_credit) {
-        const first = zio.select(.{ .credit = &ex.credit, .stop = stop }) catch return false;
-        switch (first) {
-            .stop => return false,
-            .credit => ex.credit.reset(),
-        }
+        const bits = ex.signals.waitFor(ioOf(ex), Signals.credit | Signals.closed) catch return false;
+        if (bits & Signals.closed != 0) return false;
+        ex.signals.clear(Signals.credit);
     }
     return true;
 }
@@ -1989,8 +2020,8 @@ fn pumpResponseBody(ex: *Exchange, w: *std.Io.Writer) bool {
             }
             if (writeOutbound(ex, w, chunk, ex.resp_chunked)) postExchangeEvent(ex);
         }
-        ex.out_ready.wait() catch return false;
-        ex.out_ready.reset();
+        _ = ex.signals.waitFor(ioOf(ex), Signals.out_ready) catch return false;
+        ex.signals.clear(Signals.out_ready);
     }
 }
 
@@ -2015,7 +2046,7 @@ fn pumpRaw(link: *Link, ex: *Exchange) error{Parked}!void {
 fn rawReader(link: *Link, ex: *Exchange) error{Parked}!void {
     const rd = link.reader;
     while (true) {
-        if (!waitCredit(ex, &ex.closed)) return;
+        if (!waitCredit(ex)) return;
         link.awaitInput() catch |err| {
             if (err == error.Parked) return error.Parked;
             if (!link.readCanceled()) pushLastInbound(ex, err == error.EndOfStream);
@@ -2198,7 +2229,7 @@ fn pumpTakenOver(link: *Link, ex: *Exchange, comptime read: fn (*Link, *Exchange
     defer reader.deinit();
     ex.reader = &reader;
     // A close before this point found no read to stop.
-    if (!ex.closed.isSet()) read(link, ex) catch |err| {
+    if (!ex.signals.isSet(Signals.closed)) read(link, ex) catch |err| {
         ex.reader = null;
         return err;
     };
@@ -2211,8 +2242,8 @@ fn pumpTakenOver(link: *Link, ex: *Exchange, comptime read: fn (*Link, *Exchange
     // abort, a dead peer or a failed write sets it at once. The reactor's
     // end cancels the task once, and the read takes that cancel, so then
     // the task does not wait.
-    if (!ex.reactor.destroying) ex.closed.wait() catch {};
-    ex.closed.set();
+    if (!ex.reactor.destroying) _ = ex.signals.waitFor(ioOf(ex), Signals.closed) catch {};
+    ex.signals.set(ioOf(ex), Signals.closed);
 }
 
 /// Ends a writer that still runs, and takes the connection off the
@@ -2235,7 +2266,7 @@ fn writeLast(ex: *Exchange) void {
     if (!ex.writing and !spawnWriter(ex)) return;
     zio.beginShield();
     defer zio.endShield();
-    ex.out_written.waitTimeout(.fromMilliseconds(last_write_wait_ms)) catch {};
+    _ = ex.signals.waitForTimeout(ioOf(ex), Signals.out_written, millis(last_write_wait_ms)) catch {};
 }
 
 /// A WebSocket connection. This task reads the peer's frames. A writer
@@ -2252,10 +2283,10 @@ fn pumpWebSocket(link: *Link, ex: *Exchange) error{Parked}!void {
     // reactor ends, when no tick comes.
     var rounds: u32 = 0;
     while (!ex.aborted and !ex.reactor.destroying and !ex.in.isEmpty() and rounds < 10) : (rounds += 1) {
-        ex.credit.waitTimeout(.fromMilliseconds(ws_drain_wait_ms / 10)) catch |err| {
+        _ = ex.signals.waitForTimeout(ioOf(ex), Signals.credit, millis(ws_drain_wait_ms / 10)) catch |err| {
             if (err == error.Canceled) break;
         };
-        ex.credit.reset();
+        ex.signals.clear(Signals.credit);
     }
     // What Dart queued after the end, which no writer takes.
     freeChunks(ex.reactor.gpa, &ex.out);
@@ -2269,7 +2300,7 @@ fn pumpWebSocket(link: *Link, ex: *Exchange) error{Parked}!void {
 /// through `peer_close` that nothing more comes.
 fn wsReader(link: *Link, ex: *Exchange) error{Parked}!void {
     try wsRead(link, ex);
-    ex.peer_close.set();
+    ex.signals.set(ioOf(ex), Signals.peer_close);
 }
 
 fn wsRead(link: *Link, ex: *Exchange) error{Parked}!void {
@@ -2315,7 +2346,7 @@ fn wsRead(link: *Link, ex: *Exchange) error{Parked}!void {
             message.clearRetainingCapacity();
             continue;
         }
-        if (!waitCredit(ex, &ex.closed)) return;
+        if (!waitCredit(ex)) return;
         const kind: WsKind = if (opcode == .text) .text else .binary;
         if (message.items.len == 0) {
             pushWsInbound(ex, kind, null, 0);
@@ -2336,7 +2367,7 @@ fn wsReadEnded(link: *Link, ex: *Exchange) void {
 /// close of this side's was on its way, and the connection ends.
 fn wsDropped(ex: *Exchange) void {
     if (!ex.ws_close_sent) pushWsInbound(ex, .dropped, null, 0);
-    ex.closed.set();
+    ex.signals.set(ioOf(ex), Signals.closed);
 }
 
 /// The peer's close frame. A code is two bytes and one the peer may send,
@@ -2422,8 +2453,8 @@ fn wsWriter(w: *std.Io.Writer, ex: *Exchange) void {
             writeFrame(w, opcode, payload) catch return writeFailed(ex);
             if (opcode != .close) continue;
             w.flush() catch return writeFailed(ex);
-            ex.out_written.set();
-            ex.peer_close.waitTimeout(.fromMilliseconds(ws_close_wait_ms)) catch {};
+            ex.signals.set(ioOf(ex), Signals.out_written);
+            _ = ex.signals.waitForTimeout(ioOf(ex), Signals.peer_close, millis(ws_close_wait_ms)) catch {};
             endTakenOver(ex);
             return;
         }
@@ -2439,7 +2470,7 @@ fn wsWriter(w: *std.Io.Writer, ex: *Exchange) void {
 /// connection is the task's, or once it is over. Returns whether it
 /// started one.
 fn startWriter(ex: *Exchange) bool {
-    if (ex.closed.isSet()) return false;
+    if (ex.signals.isSet(Signals.closed)) return false;
     return spawnWriter(ex);
 }
 
@@ -2448,7 +2479,7 @@ fn spawnWriter(ex: *Exchange) bool {
     if (ex.writing or ex.out.isEmpty()) return false;
     const w = ex.writer orelse return false;
     ex.writing = true;
-    ex.out_written.reset();
+    ex.signals.clear(Signals.out_written);
     ex.writers.spawn(writeOutput, .{ w, ex }) catch {
         ex.writing = false;
         writeFailed(ex);
@@ -2461,7 +2492,7 @@ fn spawnWriter(ex: *Exchange) bool {
 /// starts another.
 fn writeOutput(w: *std.Io.Writer, ex: *Exchange) void {
     defer ex.writing = false;
-    defer ex.out_written.set();
+    defer ex.signals.set(ioOf(ex), Signals.out_written);
     if (ex.link) |link| link.beginWrite();
     defer if (ex.link) |link| link.endWrite();
     if (ex.upgraded) wsWriter(w, ex) else rawWriter(w, ex);
@@ -2470,7 +2501,7 @@ fn writeOutput(w: *std.Io.Writer, ex: *Exchange) void {
 /// Lists the exchange for a writer, which the reactor's next tick starts.
 /// Dart queues output outside any task, where none can be spawned.
 fn wantWriter(ex: *Exchange) void {
-    if (ex.writing or ex.writer_wanted or ex.writer == null or ex.closed.isSet()) return;
+    if (ex.writing or ex.writer_wanted or ex.writer == null or ex.signals.isSet(Signals.closed)) return;
     ex.writer_wanted = true;
     ex.reactor.writers_wanted.append(&ex.writer_wanted_node);
 }
@@ -2487,7 +2518,7 @@ fn writeFailed(ex: *Exchange) void {
 /// Ends a WebSocket or a raw connection from outside its read. Sets
 /// `closed`, and the first call while the read runs cancels it.
 fn endTakenOver(ex: *Exchange) void {
-    ex.closed.set();
+    ex.signals.set(ioOf(ex), Signals.closed);
     const reader = ex.reader orelse {
         // No read to stop. A parked connection starts its task for the
         // end.
@@ -2522,8 +2553,8 @@ fn drainOutbound(ex: *Exchange) void {
             ex.reactor.gpa.destroy(chunk);
             if (last) return;
         }
-        ex.out_ready.wait() catch return;
-        ex.out_ready.reset();
+        _ = ex.signals.waitFor(ioOf(ex), Signals.out_ready) catch return;
+        ex.signals.clear(Signals.out_ready);
     }
 }
 
@@ -2546,20 +2577,20 @@ fn freeChunks(gpa: std.mem.Allocator, queue: *Fifo) void {
 /// and reported while the handler still runs. Nothing is spent on
 /// requests whose handler never asks.
 fn park(link: *Link, ex: *Exchange, pumping: bool) !void {
-    if (ex.answer.isSet(Answer.done)) return;
-    const io = ex.reactor.rt.io();
+    if (ex.signals.isSet(Signals.done)) return;
+    const io = ioOf(ex);
     // A body pump reads the socket already, and reports the peer going
     // away itself.
     if (pumping) {
-        _ = try ex.answer.waitFor(io, Answer.done);
+        _ = try ex.signals.waitFor(io, Signals.done);
         return;
     }
-    const bits = try ex.answer.waitFor(io, Answer.done | Answer.watch);
-    if (bits & Answer.done != 0) return;
+    const bits = try ex.signals.waitFor(io, Signals.done | Signals.watch);
+    if (bits & Signals.done != 0) return;
     link.setReadTimeout(.none);
     var watcher: ?zio.JoinHandle(void) = zio.spawn(peerWatcher, .{ link, ex }) catch null;
     defer if (watcher) |*wt| wt.cancel();
-    _ = try ex.answer.waitFor(io, Answer.done);
+    _ = try ex.signals.waitFor(io, Signals.done);
 }
 
 /// Reads into the connection's buffer while the task is parked. EOF means
@@ -3859,7 +3890,7 @@ export fn relic_respond(
     ex.close_after = close_after;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.answer.post(ex.reactor.rt.io(), Answer.done);
+    ex.signals.set(ioOf(ex), Signals.done);
 }
 
 /// Answers with the `len` bytes Dart wrote into the view's `scratch`,
@@ -3870,7 +3901,7 @@ export fn relic_respond_inline(v: *ExchangeView, len: u32, close_after: bool) vo
     ex.close_after = close_after;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.answer.post(ex.reactor.rt.io(), Answer.done);
+    ex.signals.set(ioOf(ex), Signals.done);
 }
 
 /// Like relic_respond, but the body follows through relic_write_chunk and
@@ -3893,7 +3924,7 @@ export fn relic_respond_stream(
     ex.close_after = close_after;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.answer.post(ex.reactor.rt.io(), Answer.done);
+    ex.signals.set(ioOf(ex), Signals.done);
 }
 
 /// Hands over one chunk of a streamed response. Ownership of `data`,
@@ -3915,7 +3946,7 @@ fn outputQueued(ex: *Exchange) void {
     if (ex.hijacked) return wantWriter(ex);
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.out_ready.set();
+    ex.signals.set(ioOf(ex), Signals.out_ready);
 }
 
 /// Ends a streamed response. `ok` false drops the connection instead of
@@ -3949,7 +3980,7 @@ export fn relic_read_chunk(v: *ExchangeView, data: *?[*]u8, len: *usize, status:
     ex.in_pending -= 1;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.credit.set();
+    ex.signals.set(ioOf(ex), Signals.credit);
     return 1;
 }
 
@@ -3959,7 +3990,7 @@ export fn relic_watch(v: *ExchangeView) void {
     const ex: *Exchange = @fieldParentPtr("view", v);
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.answer.post(ex.reactor.rt.io(), Answer.watch);
+    ex.signals.set(ioOf(ex), Signals.watch);
 }
 
 /// Drops the connection without a response. Frees nothing Dart owns.
@@ -3968,7 +3999,7 @@ export fn relic_abort(v: *ExchangeView) void {
     ex.aborted = true;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.answer.post(ex.reactor.rt.io(), Answer.done);
+    ex.signals.set(ioOf(ex), Signals.done);
     endTakenOver(ex);
 }
 
@@ -3981,7 +4012,7 @@ export fn relic_hijack(v: *ExchangeView) void {
     ex.hijacked = true;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.answer.post(ex.reactor.rt.io(), Answer.done);
+    ex.signals.set(ioOf(ex), Signals.done);
 }
 
 /// Answers with the 101 head Dart encoded, `head_len` bytes from
@@ -3997,7 +4028,7 @@ export fn relic_ws_upgrade(v: *ExchangeView, head: [*]u8, head_len: u32, max_mes
     ex.ws_max_message = max_message;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.answer.post(ex.reactor.rt.io(), Answer.done);
+    ex.signals.set(ioOf(ex), Signals.done);
 }
 
 /// Queues a frame for the peer: `opcode` 1 for text, 2 for binary, 9 for
@@ -4029,7 +4060,7 @@ export fn relic_ws_read(v: *ExchangeView, data: *?[*]u8, len: *usize, kind: *u8)
     ex.in_pending -= 1;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.credit.set();
+    ex.signals.set(ioOf(ex), Signals.credit);
     return 1;
 }
 
