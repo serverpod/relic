@@ -31,9 +31,12 @@ final class ResponseHead {
     final statusLine = _statusLineFor(response.statusCode);
     final transferEncoding = framing.transferEncoding?.join(', ');
     var bound = statusLine.length + 2;
-    for (final name in headers.names) {
-      for (final value in headers.values(name)) {
-        bound += name.lower.length + value.length + 4;
+    // An empty Headers skips the name walk and its iterator.
+    if (!headers.isEmpty) {
+      for (final name in headers.names) {
+        for (final value in headers.values(name)) {
+          bound += name.lower.length + value.length + 4;
+        }
       }
     }
     if (framing.contentType case final contentType?) {
@@ -71,10 +74,12 @@ final class ResponseHead {
   int writeTo(Uint8List out) {
     out.setRange(0, _statusLine.length, _statusLine);
     var off = _statusLine.length;
-    for (final name in _headers.names) {
-      if (ResponseFraming.isFramingHeader(name)) continue;
-      for (final value in _headers.values(name)) {
-        off = _field(out, off, name.lower, value);
+    if (!_headers.isEmpty) {
+      for (final name in _headers.names) {
+        if (ResponseFraming.isFramingHeader(name)) continue;
+        for (final value in _headers.values(name)) {
+          off = _field(out, off, name.lower, value);
+        }
       }
     }
     if (_framing.contentType case final contentType?) {

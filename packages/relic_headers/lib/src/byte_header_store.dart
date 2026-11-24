@@ -76,6 +76,9 @@ final class ByteHeaderStore extends HeaderStore implements ByteHeaderSource {
   int get fieldCount => slots.length ~/ 4;
 
   @override
+  bool get isEmpty => slots.isEmpty;
+
+  @override
   Iterable<HeaderName> get names {
     if (_names case final names?) return names;
     final names = <HeaderName>[];
