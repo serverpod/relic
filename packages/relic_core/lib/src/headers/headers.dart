@@ -662,6 +662,9 @@ base mixin _StoreReads on HeaderStore, HeaderValues {
   int get fieldCount => _store.fieldCount;
 
   @override
+  bool get isEmpty => _store.isEmpty;
+
+  @override
   void forEach(void Function(HeaderName name, String value) visit) =>
       _store.forEach(visit);
 

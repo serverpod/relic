@@ -29,6 +29,9 @@ final class MapHeaderStore extends MutableHeaderStore {
   bool contains(HeaderName name) => _fields.containsKey(name);
 
   @override
+  bool get isEmpty => _fields.isEmpty;
+
+  @override
   int get fieldCount {
     var count = 0;
     for (final values in _fields.values) {

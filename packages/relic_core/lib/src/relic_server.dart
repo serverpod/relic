@@ -215,13 +215,19 @@ final class _RelicServer implements RelicServer {
     FutureOr<void> pending,
   ) {
     if (pending is Future<void>) {
-      return pending.catchError(
-        (Object error, StackTrace stackTrace) =>
-            _fail(exchange, request, error, stackTrace),
-      );
+      return _catchFailure(exchange, request, pending);
     }
     return pending;
   }
+
+  Future<void> _catchFailure(
+    AdapterExchange exchange,
+    Request request,
+    Future<void> pending,
+  ) => pending.catchError(
+    (Object error, StackTrace stackTrace) =>
+        _fail(exchange, request, error, stackTrace),
+  );
 
   FutureOr<void> _dispatch(
     AdapterExchange exchange,
@@ -232,53 +238,69 @@ final class _RelicServer implements RelicServer {
       case final Response response:
         return exchange.respond(response);
       case final Hijack hijack:
-        // A hijacked channel bypasses the server, which then cannot hold
-        // the no-content rule for HEAD (RFC 9110 9.3.2). A HEAD route of
-        // its own may hijack.
-        if (request.isHeadFallback) {
-          return exchange.respond(_methodNotAllowed(request));
-        }
-        return _withChannel(exchange, (channel) {
-          _keep(channel);
-          return hijack.callback(channel);
-        });
+        return _dispatchHijack(exchange, request, hijack);
       case final WebSocketUpgrade upgrade:
-        // The opening handshake is a GET (RFC 6455 4.1).
-        if (request.method != Method.get) {
-          return exchange.respond(_methodNotAllowed(request));
-        }
-        if (!_isOriginAllowed(request, upgrade)) {
-          return exchange.respond(Response.forbidden());
-        }
-        // A request that is not a valid opening handshake (RFC 6455 4.2.1)
-        // gets 400 here, so an adapter's upgradeWebSocket never sees one.
-        final acceptKey = webSocketAcceptKey(request);
-        if (acceptKey == null) {
-          return exchange.respond(
-            Response.badRequest(
-              body: Body.fromString('Not a WebSocket upgrade request'),
-            ),
-          );
-        }
-        final capabilities = _adapter!.capabilities;
-        if (capabilities.webSocket) {
-          final socket = exchange.upgradeWebSocket(acceptKey);
-          if (socket is Future<RelicWebSocket>) {
-            return socket.then((socket) => _handOver(socket, upgrade));
-          }
-          _handOver(socket, upgrade);
-          return null;
-        }
-        if (!capabilities.hijack) {
-          return exchange.respond(Response.notImplemented());
-        }
-        // The RFC 6455 opening handshake on a raw channel, for an adapter
-        // with no framer of its own.
-        return _withChannel(
-          exchange,
-          (channel) => _frame(channel, acceptKey, upgrade),
-        );
+        return _dispatchUpgrade(exchange, request, upgrade);
     }
+  }
+
+  FutureOr<void> _dispatchHijack(
+    AdapterExchange exchange,
+    Request request,
+    Hijack hijack,
+  ) {
+    // A hijacked channel bypasses the server, which then cannot hold
+    // the no-content rule for HEAD (RFC 9110 9.3.2). A HEAD route of
+    // its own may hijack.
+    if (request.isHeadFallback) {
+      return exchange.respond(_methodNotAllowed(request));
+    }
+    return _withChannel(exchange, (channel) {
+      _keep(channel);
+      return hijack.callback(channel);
+    });
+  }
+
+  FutureOr<void> _dispatchUpgrade(
+    AdapterExchange exchange,
+    Request request,
+    WebSocketUpgrade upgrade,
+  ) {
+    // The opening handshake is a GET (RFC 6455 4.1).
+    if (request.method != Method.get) {
+      return exchange.respond(_methodNotAllowed(request));
+    }
+    if (!_isOriginAllowed(request, upgrade)) {
+      return exchange.respond(Response.forbidden());
+    }
+    // A request that is not a valid opening handshake (RFC 6455 4.2.1)
+    // gets 400 here, so an adapter's upgradeWebSocket never sees one.
+    final acceptKey = webSocketAcceptKey(request);
+    if (acceptKey == null) {
+      return exchange.respond(
+        Response.badRequest(
+          body: Body.fromString('Not a WebSocket upgrade request'),
+        ),
+      );
+    }
+    final capabilities = _adapter!.capabilities;
+    if (capabilities.webSocket) {
+      final socket = exchange.upgradeWebSocket(acceptKey);
+      if (socket is Future<RelicWebSocket>) {
+        return socket.then((socket) => _handOver(socket, upgrade));
+      }
+      _handOver(socket, upgrade);
+      return null;
+    }
+    if (!capabilities.hijack) {
+      return exchange.respond(Response.notImplemented());
+    }
+    // The RFC 6455 opening handshake on a raw channel, for an adapter
+    // with no framer of its own.
+    return _withChannel(
+      exchange,
+      (channel) => _frame(channel, acceptKey, upgrade),
+    );
   }
 
   /// A 405 whose `Allow` lists the methods routed on the request's path

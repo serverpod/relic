@@ -6,7 +6,8 @@ import '../body/types/body_type.dart';
 import '../body/types/mime_type.dart';
 import '../context/result.dart';
 import '../headers/exception/header_exception.dart';
-import '../headers/standard_headers_extensions.dart';
+import '../headers/header_accessor.dart';
+import '../headers/headers.dart';
 import '../headers/typed/headers/connection_header.dart';
 import '../headers/typed/headers/transfer_encoding_header.dart';
 import '../util/http_date.dart';
@@ -112,9 +113,7 @@ final class ResponseFraming {
     // Most responses set neither Connection nor Transfer-Encoding, so the
     // parse runs only when the header is there.
     final setsConnection = headers.contains(HeaderName.connection);
-    final own = setsConnection
-        ? _own(() => headers.connection, HeaderName.connection)
-        : null;
+    final own = setsConnection ? _own(headers, Headers.connection) : null;
     // An HTTP/1.0 client keeps the connection only when the response says
     // keep-alive, so a Connection value of the handler's without it ends
     // the connection here too.
@@ -134,10 +133,7 @@ final class ResponseFraming {
       if (headers.contains(HeaderName.transferEncoding)) {
         codings = [
           for (final coding
-              in _own(
-                    () => headers.transferEncoding,
-                    HeaderName.transferEncoding,
-                  )?.encodings ??
+              in _own(headers, Headers.transferEncoding)?.encodings ??
                   const <TransferEncoding>[])
             if (coding.name != TransferEncoding.chunked.name) coding.name,
         ];
@@ -197,9 +193,12 @@ final class ResponseFraming {
   /// A value the handler set that does not parse is the handler's error,
   /// not the client's, so it is a [FormatException] and not the
   /// [HeaderException] the core answers with 400.
-  static T _own<T>(T Function() read, HeaderName name) {
+  static T? _own<T extends Object>(
+    Headers headers,
+    HeaderAccessor<T> accessor,
+  ) {
     try {
-      return read();
+      return headers(accessor);
     } on HeaderException catch (e) {
       throw FormatException(
         "The response's ${e.headerType} header does not parse: "
