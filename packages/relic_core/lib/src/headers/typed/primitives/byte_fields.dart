@@ -148,6 +148,10 @@ void _splitInto(
   bool unique = true,
 }) {
   final length = bytes.length;
+  // One buffer read per field: `sublistView` reads it per element, and
+  // the read allocates.
+  final buffer = bytes.buffer;
+  final base = bytes.offsetInBytes;
   var start = 0;
   while (start <= length) {
     var end = indexOfByte(bytes, separator, start, length);
@@ -156,7 +160,7 @@ void _splitInto(
     final s = trimStart(bytes, start, end);
     final e = trimEnd(bytes, s, end);
     if (s < e) {
-      final element = Uint8List.sublistView(bytes, s, e);
+      final element = buffer.asUint8List(base + s, e - s);
       var seen = false;
       if (unique) {
         for (final other in elements) {
