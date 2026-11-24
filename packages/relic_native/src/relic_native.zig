@@ -365,10 +365,10 @@ const Exchange = struct {
     /// A close frame is queued or written on a WebSocket. After it the
     /// task hands Dart no message and answers no ping.
     ws_close_sent: bool = false,
-    /// The connection task while it reads a WebSocket's frames or a raw
-    /// connection's bytes. endTakenOver takes it to stop that read, since
-    /// no event reaches a read.
-    reader: ?*zio.CancelHandle = null,
+    /// The connection task reads a WebSocket's frames or a raw
+    /// connection's bytes. endTakenOver shuts the socket's read side to end
+    /// that read, since no event reaches a read.
+    reading: bool = false,
     /// Where a WebSocket's frames or a raw connection's bytes go, once the
     /// connection is the task's. No writer starts without it.
     writer: ?*std.Io.Writer = null,
@@ -2236,18 +2236,13 @@ fn pumpTakenOver(link: *Link, ex: *Exchange, comptime read: fn (*Link, *Exchange
     // The peer may have nothing to say for long. The read parks the
     // connection then, and takes the buffers again once there is input.
     link.giveBuffers();
-    var reader = zio.CancelHandle.current();
-    defer reader.deinit();
-    ex.reader = &reader;
+    ex.reading = true;
     // A close before this point found no read to stop.
     if (!ex.signals.isSet(Signals.closed)) read(link, ex) catch |err| {
-        ex.reader = null;
+        ex.reading = false;
         return err;
     };
-    // A stop took the reader. Its cancel is still pending when the read
-    // ended on its own first, and must not end a wait below.
-    if (ex.reader == null) zio.checkCancel() catch {};
-    ex.reader = null;
+    ex.reading = false;
     // The writer sets `closed` once the last of the output is out, a
     // WebSocket's close frame or the end of a raw connection's sink. An
     // abort, a dead peer or a failed write sets it at once. The reactor's
@@ -2531,14 +2526,17 @@ fn writeFailed(ex: *Exchange) void {
 /// `closed`, and the first call while the read runs cancels it.
 fn endTakenOver(ex: *Exchange) void {
     ex.signals.set(ioOf(ex), Signals.closed);
-    const reader = ex.reader orelse {
+    const link = ex.link orelse return;
+    if (!ex.reading) {
         // No read to stop. A parked connection starts its task for the
         // end.
-        if (ex.link) |link| unparkConn(@fieldParentPtr("conn", link.conn));
+        unparkConn(@fieldParentPtr("conn", link.conn));
         return;
-    };
-    ex.reader = null;
-    reader.requestCancel();
+    }
+    ex.reading = false;
+    // The read ends as if the peer had nothing more to say. The write side
+    // stays open for what is still to go out.
+    link.stream.shutdown(.receive) catch {};
 }
 
 fn writeChunk(w: *std.Io.Writer, data: []const u8, chunked: bool) !void {
@@ -5113,11 +5111,11 @@ test "rest: a cancel that comes with the input does not end the connection" {
 fn testReading(r: *Reactor, ex: *Exchange) !void {
     var out: [4]*ExchangeView = undefined;
     var rounds: usize = 0;
-    while (ex.reader == null and r.parked == 0 and rounds < 200) : (rounds += 1) {
+    while (!ex.reading and r.parked == 0 and rounds < 200) : (rounds += 1) {
         _ = relic_reactor_tick(r, 0, &out, out.len);
         sleepMs(5);
     }
-    try std.testing.expect(ex.reader != null or r.parked == 1);
+    try std.testing.expect(ex.reading or r.parked == 1);
 }
 
 /// Ticks until the reactor has no connection left.
