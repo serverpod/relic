@@ -349,11 +349,10 @@ const Exchange = struct {
     /// A WebSocket message over this many bytes closes the connection
     /// with 1009.
     ws_max_message: u32 = 0,
-    /// Set by Dart when it answered, aborted or hijacked.
-    done: zio.Event = .init,
-    /// Set by Dart when a handler asks for `cancelled`. The task then
-    /// watches the socket for EOF while it waits.
-    watch: zio.Event = .init,
+    /// What Dart has said about the exchange while the task is parked:
+    /// that it answered, aborted or hijacked, or that a handler asks for
+    /// `cancelled`, after which the task watches the socket for EOF.
+    answer: Answer = .{},
     /// Outbound chunks. A streamed body sets `out_ready` after every push.
     /// On a WebSocket or a raw connection, a push from Dart lists the
     /// exchange for a writer, which the next tick starts. A frame the
@@ -404,6 +403,35 @@ const Exchange = struct {
 
     fn init(self: *Exchange, reactor: *Reactor, view: ExchangeView) void {
         self.* = .{ .view = view, .reactor = reactor };
+    }
+};
+
+/// Bits Dart sets on a parked exchange, never clears. The task waits on
+/// the word with std.Io's futex, so the wait needs nothing of zio.
+const Answer = struct {
+    bits: std.atomic.Value(u32) = .init(0),
+
+    const done: u32 = 1;
+    const watch: u32 = 2;
+
+    /// Sets `bit` and wakes the task. The wake reads only the address, so
+    /// a task that already resumed and left its frame is no hazard.
+    fn post(self: *Answer, io: std.Io, bit: u32) void {
+        _ = self.bits.fetchOr(bit, .release);
+        io.futexWake(u32, &self.bits.raw, 1);
+    }
+
+    fn isSet(self: *const Answer, bit: u32) bool {
+        return self.bits.load(.acquire) & bit != 0;
+    }
+
+    /// Waits until one of the bits in `mask` is set and returns the word.
+    fn waitFor(self: *Answer, io: std.Io, mask: u32) std.Io.Cancelable!u32 {
+        while (true) {
+            const bits = self.bits.load(.acquire);
+            if (bits & mask != 0) return bits;
+            try io.futexWait(u32, &self.bits.raw, bits);
+        }
     }
 };
 
@@ -2518,20 +2546,20 @@ fn freeChunks(gpa: std.mem.Allocator, queue: *Fifo) void {
 /// and reported while the handler still runs. Nothing is spent on
 /// requests whose handler never asks.
 fn park(link: *Link, ex: *Exchange, pumping: bool) !void {
-    if (ex.done.isSet()) return;
+    if (ex.answer.isSet(Answer.done)) return;
+    const io = ex.reactor.rt.io();
     // A body pump reads the socket already, and reports the peer going
     // away itself.
-    if (pumping) return ex.done.wait();
-    const first = try zio.select(.{ .done = &ex.done, .watch = &ex.watch });
-    switch (first) {
-        .done => {},
-        .watch => {
-            link.setReadTimeout(.none);
-            var watcher: ?zio.JoinHandle(void) = zio.spawn(peerWatcher, .{ link, ex }) catch null;
-            defer if (watcher) |*wt| wt.cancel();
-            try ex.done.wait();
-        },
+    if (pumping) {
+        _ = try ex.answer.waitFor(io, Answer.done);
+        return;
     }
+    const bits = try ex.answer.waitFor(io, Answer.done | Answer.watch);
+    if (bits & Answer.done != 0) return;
+    link.setReadTimeout(.none);
+    var watcher: ?zio.JoinHandle(void) = zio.spawn(peerWatcher, .{ link, ex }) catch null;
+    defer if (watcher) |*wt| wt.cancel();
+    _ = try ex.answer.waitFor(io, Answer.done);
 }
 
 /// Reads into the connection's buffer while the task is parked. EOF means
@@ -3831,7 +3859,7 @@ export fn relic_respond(
     ex.close_after = close_after;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.done.set();
+    ex.answer.post(ex.reactor.rt.io(), Answer.done);
 }
 
 /// Answers with the `len` bytes Dart wrote into the view's `scratch`,
@@ -3842,7 +3870,7 @@ export fn relic_respond_inline(v: *ExchangeView, len: u32, close_after: bool) vo
     ex.close_after = close_after;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.done.set();
+    ex.answer.post(ex.reactor.rt.io(), Answer.done);
 }
 
 /// Like relic_respond, but the body follows through relic_write_chunk and
@@ -3865,7 +3893,7 @@ export fn relic_respond_stream(
     ex.close_after = close_after;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.done.set();
+    ex.answer.post(ex.reactor.rt.io(), Answer.done);
 }
 
 /// Hands over one chunk of a streamed response. Ownership of `data`,
@@ -3931,7 +3959,7 @@ export fn relic_watch(v: *ExchangeView) void {
     const ex: *Exchange = @fieldParentPtr("view", v);
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.watch.set();
+    ex.answer.post(ex.reactor.rt.io(), Answer.watch);
 }
 
 /// Drops the connection without a response. Frees nothing Dart owns.
@@ -3940,7 +3968,7 @@ export fn relic_abort(v: *ExchangeView) void {
     ex.aborted = true;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.done.set();
+    ex.answer.post(ex.reactor.rt.io(), Answer.done);
     endTakenOver(ex);
 }
 
@@ -3953,7 +3981,7 @@ export fn relic_hijack(v: *ExchangeView) void {
     ex.hijacked = true;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.done.set();
+    ex.answer.post(ex.reactor.rt.io(), Answer.done);
 }
 
 /// Answers with the 101 head Dart encoded, `head_len` bytes from
@@ -3969,7 +3997,7 @@ export fn relic_ws_upgrade(v: *ExchangeView, head: [*]u8, head_len: u32, max_mes
     ex.ws_max_message = max_message;
     const call = DartCall.begin(ex.reactor);
     defer call.end();
-    ex.done.set();
+    ex.answer.post(ex.reactor.rt.io(), Answer.done);
 }
 
 /// Queues a frame for the peer: `opcode` 1 for text, 2 for binary, 9 for
