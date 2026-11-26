@@ -515,6 +515,8 @@ final class NativeAdapter implements Adapter {
             _exchangesOut,
             _batchSize,
           )
+        : waitUs == 0
+        ? native.reactorTickNow(_reactor, 0, _exchangesOut, _batchSize)
         : native.reactorTick(_reactor, waitUs, _exchangesOut, _batchSize),
   );
 
