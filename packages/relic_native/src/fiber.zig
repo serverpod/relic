@@ -45,6 +45,7 @@ const tls = @import("ztls");
 const z = @import("zlib");
 const dart = @import("dart_dl");
 const pem_key = @import("pem_key.zig");
+const tls_load = @import("tls_load.zig");
 const header_names = @import("header_names.zig");
 const name_lookup = @import("name_lookup.zig");
 const abi = @import("abi.zig");
@@ -2684,7 +2685,7 @@ fn loadCertKeyPair(gpa: std.mem.Allocator, pem: *const TlsPem) !*tls.CertKeyPair
     // ztls sends the chain as given. A certificate that is unreadable,
     // expired or shares a subject with another is refused here, as
     // before ztls.
-    var bundle = certificateBundle(gpa, chain) catch |err| switch (err) {
+    var bundle = tls_load.certificateBundle(gpa, chain) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.CertificateChain,
     };
@@ -2699,40 +2700,6 @@ fn loadCertKeyPair(gpa: std.mem.Allocator, pem: *const TlsPem) !*tls.CertKeyPair
     return pair;
 }
 
-/// `pem`'s certificates in a std bundle, which drops one that is
-/// unreadable, expired or whose subject another one has. error.Rejected
-/// when it dropped any, or there were none.
-fn certificateBundle(gpa: std.mem.Allocator, pem: []const u8) !std.crypto.Certificate.Bundle {
-    const Bundle = std.crypto.Certificate.Bundle;
-    const base64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const now = std.Io.Clock.real.now(io).toSeconds();
-    var bundle: Bundle = .empty;
-    errdefer bundle.deinit(gpa);
-    const begin_marker = "-----BEGIN CERTIFICATE-----";
-    const end_marker = "-----END CERTIFICATE-----";
-    var count: usize = 0;
-    var start: usize = 0;
-    while (std.mem.indexOfPos(u8, pem, start, begin_marker)) |begin| {
-        const cert_start = begin + begin_marker.len;
-        const cert_end = std.mem.indexOfPos(u8, pem, cert_start, end_marker) orelse return error.Rejected;
-        start = cert_end + end_marker.len;
-        const encoded = std.mem.trim(u8, pem[cert_start..cert_end], " \t\r\n");
-        const size = base64.calcSizeUpperBound(encoded.len);
-        try bundle.bytes.ensureUnusedCapacity(gpa, size);
-        const decoded_start: u32 = @intCast(bundle.bytes.items.len);
-        const decoded = base64.decode(bundle.bytes.unusedCapacitySlice(), encoded) catch return error.Rejected;
-        bundle.bytes.items.len += decoded;
-        bundle.parseCert(gpa, decoded_start, now) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.Rejected,
-        };
-        count += 1;
-    }
-    if (count == 0 or bundle.map.count() != count) return error.Rejected;
-    return bundle;
-}
-
 fn freeCertKeyPair(gpa: std.mem.Allocator, pair: *tls.CertKeyPair) void {
     pair.deinit(gpa);
     gpa.destroy(pair);
@@ -2743,17 +2710,12 @@ fn freeCertKeyPair(gpa: std.mem.Allocator, pair: *tls.CertKeyPair) void {
 fn loadClientAuth(gpa: std.mem.Allocator, pem: *const TlsPem) !?*tls.TrustStore {
     const ptr = pem.client_authorities orelse return null;
     const authorities = ptr[0..pem.client_authorities_len];
-    var bundle = certificateBundle(gpa, authorities) catch |err| switch (err) {
+    var bundle = tls_load.certificateBundle(gpa, authorities) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.ClientAuthorities,
     };
     defer bundle.deinit(gpa);
-    var certs = bundle.map.valueIterator();
-    while (certs.next()) |index| {
-        if (!isCertificateAuthority(.{ .buffer = bundle.bytes.items, .index = index.* })) {
-            return error.ClientAuthorities;
-        }
-    }
+    if (!tls_load.allCertificateAuthorities(&bundle)) return error.ClientAuthorities;
     const store = try gpa.create(tls.TrustStore);
     errdefer gpa.destroy(store);
     store.* = tls.TrustStore.init() catch return error.OutOfMemory;
@@ -2768,45 +2730,6 @@ fn loadClientAuth(gpa: std.mem.Allocator, pem: *const TlsPem) !?*tls.TrustStore 
 fn freeClientAuth(gpa: std.mem.Allocator, store: *tls.TrustStore) void {
     store.deinit();
     gpa.destroy(store);
-}
-
-/// Whether `cert` has basicConstraints with cA set. std verifies a chain
-/// by issuer name, dates and signature alone, so this is the only check
-/// that a client authority is one.
-fn isCertificateAuthority(cert: std.crypto.Certificate) bool {
-    const Certificate = std.crypto.Certificate;
-    const der = Certificate.der;
-    const bytes = cert.buffer;
-    const certificate = der.Element.parse(bytes, cert.index) catch return false;
-    const tbs = der.Element.parse(bytes, certificate.slice.start) catch return false;
-    // The version is an explicit [0]. Without it the certificate is v1,
-    // which has no extensions.
-    var elem = der.Element.parse(bytes, tbs.slice.start) catch return false;
-    if (@as(u8, @bitCast(elem.identifier)) != 0xa0) return false;
-    // serialNumber, signature, issuer, validity, subject,
-    // subjectPublicKeyInfo, then the extensions as an explicit [3].
-    for (0..7) |_| elem = der.Element.parse(bytes, elem.slice.end) catch return false;
-    if (@as(u8, @bitCast(elem.identifier)) != 0xa3) return false;
-    const extensions = der.Element.parse(bytes, elem.slice.start) catch return false;
-    var ext_i = extensions.slice.start;
-    while (ext_i < extensions.slice.end) {
-        const extension = der.Element.parse(bytes, ext_i) catch return false;
-        ext_i = extension.slice.end;
-        const oid = der.Element.parse(bytes, extension.slice.start) catch return false;
-        const id = Certificate.parseExtensionId(bytes, oid) catch continue;
-        if (id != .basic_constraints) continue;
-        // An optional critical flag comes before the value.
-        var value = der.Element.parse(bytes, oid.slice.end) catch return false;
-        if (value.identifier.tag == .boolean) {
-            value = der.Element.parse(bytes, value.slice.end) catch return false;
-        }
-        // BasicConstraints is SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }.
-        const constraints = der.Element.parse(bytes, value.slice.start) catch return false;
-        if (constraints.slice.start == constraints.slice.end) return false;
-        const ca = der.Element.parse(bytes, constraints.slice.start) catch return false;
-        return ca.identifier.tag == .boolean and ca.slice.end > ca.slice.start and bytes[ca.slice.start] != 0;
-    }
-    return false;
 }
 
 /// SHA-256 over `pem`, its fields length-prefixed, or null without one.
