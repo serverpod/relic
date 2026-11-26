@@ -1,8 +1,7 @@
 //! The C ABI of relic_native, which lib/src/bindings.dart binds, declared
-//! apart from the core that serves it. A call does its work here when it
-//! needs nothing of the core, and hands it to the core otherwise. A
-//! core's root file is the `Core` of `Abi(Core)`, and exports its calls
-//! with `exportAll`.
+//! once for both cores. A call does its work here when both cores do the
+//! same, and hands it to the core otherwise. A core's root file is the
+//! `Core` of `Abi(Core)`, and exports its calls with `exportAll`.
 
 const std = @import("std");
 const dart = @import("dart_dl");

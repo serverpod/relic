@@ -1,7 +1,8 @@
-//! What a reactor is made of besides its connections: the waiter thread
-//! that wakes an idle isolate, the events it has for Dart, the Date it
-//! stamps on responses, the buffers its connections borrow, and the clock
-//! and the std.Io for code that runs outside any runtime.
+//! What a reactor of either core is made of besides its connections:
+//! the waiter thread that wakes an idle isolate, the events it has for
+//! Dart, the Date it stamps on responses, the buffers its connections
+//! borrow, and the clock and the std.Io for code that runs outside any
+//! runtime.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -181,6 +182,10 @@ pub const Waiter = struct {
     /// milliseconds, or max when it has none.
     armed: std.atomic.Value(bool) = .init(false),
     until: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
+    /// Whether the loop took the wait `arm` announced. It takes none
+    /// while it has a wake or changes for a poll, and the thread then
+    /// posts without waiting.
+    announced: std.atomic.Value(bool) = .init(false),
 
     /// Starts the thread on `loop`, posting to `port`. Returns once a wake
     /// of the loop reaches the thread, not the caller.
@@ -209,19 +214,25 @@ pub const Waiter = struct {
     }
 
     /// Arms the thread to wait until the loop has events or `until` is
-    /// due, in milliseconds on nowMs's clock, max for no deadline.
+    /// due, in milliseconds on nowMs's clock, max for no deadline. Called
+    /// on the reactor's thread, which announces the wait, since the loop
+    /// reads backend state for it that a tick writes.
     pub fn arm(self: *Waiter, until: i64) void {
+        // A wake from here on reaches the handle. A wake since the last
+        // tick means work already.
+        const announced = self.loop.prepareHostWait();
         if (self.armed.load(.acquire)) {
-            // Already waiting. The tick that led here cleared the announced
-            // wait, so a wake since would skip the waiter. Announce it again,
-            // or poke the waiter when such a wake is pending.
-            if (!self.loop.prepareHostWait()) self.poke();
+            // Already waiting. The tick that led here cleared the wait
+            // announced for it, which the call above restores. A wake that
+            // came in between pokes the waiter.
+            if (!announced) self.poke();
             // A deadline earlier than the one it waits with reaches it through
             // the pipe. The spurious message that follows costs one tick.
             if (until < self.until.load(.acquire)) self.poke();
             return;
         }
         self.until.store(until, .release);
+        self.announced.store(announced, .release);
         self.armed.store(true, .release);
         self.arm_event.set(threadIo());
     }
@@ -239,9 +250,7 @@ pub const Waiter = struct {
                 -1
             else
                 @intCast(@max(0, @min(until - nowMs(), std.math.maxInt(i32))));
-            // A wake since the last tick means work already. Otherwise a wake
-            // from now on reaches the handle.
-            if (self.loop.prepareHostWait()) self.poker.wait(self.host_handle, timeout);
+            if (self.announced.load(.acquire)) self.poker.wait(self.host_handle, timeout);
             self.armed.store(false, .release);
             if (self.stopping.load(.acquire)) return;
             if (dart.Dart_PostInteger_DL) |post| _ = post(self.port, 0);

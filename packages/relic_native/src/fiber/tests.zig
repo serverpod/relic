@@ -278,6 +278,9 @@ test "wait: a tick while the waiter is armed does not lose the next wake" {
     const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
     defer relic_reactor_destroy(r);
     var out: [4]*ExchangeView = undefined;
+    // A new io_uring loop arms its waker in its first poll. Until then the
+    // waiter hands the turn back to Dart instead of waiting.
+    _ = relic_reactor_tick(r, 0, &out, out.len);
 
     // The waiter announces its wait and parks with no deadline.
     relic_reactor_wait(r);

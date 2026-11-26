@@ -1,4 +1,4 @@
-//! The intrusive queue a core hands values between threads with.
+//! The intrusive queue both cores hand values between threads with.
 
 const std = @import("std");
 

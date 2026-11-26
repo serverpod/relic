@@ -1,0 +1,1294 @@
+//! One connection as an explicit state machine on its reactor's loop.
+//!
+//! The socket has at most one receive, one send and one other operation
+//! in flight. Their completions run on the isolate's thread inside a
+//! tick, and move the connection on: a head that is in goes on the
+//! reactor's ready list for Dart, an answer Dart gives is applied at the
+//! next tick and sent, and a sent response starts the wait for the next
+//! request. Nothing here blocks or switches stacks.
+//!
+//! What goes out waits in a queue of segments, each a few byte runs and a
+//! mark that fires once they are written: a chunk of a streamed response
+//! tells Dart it is out, the last segment of a response ends it. A body
+//! that streams in is decoded out of the read buffer into chunks for Dart,
+//! at most `in_credit` ahead of what Dart has taken.
+//!
+//! A connection ends by cancelling what it has in flight and closing the
+//! socket through the loop once every completion is back. Dart may still
+//! hold the view then, until it answers, so the memory goes only when
+//! both are done.
+
+const std = @import("std");
+const zio = @import("zio");
+const abi = @import("../abi.zig");
+const http = @import("../http.zig");
+const reactor_mod = @import("reactor.zig");
+
+const ev = zio.ev;
+const ExchangeView = abi.ExchangeView;
+const Response = @import("../exports.zig").Response;
+const peerBytes = abi.peerBytes;
+const http_date_len = abi.http_date_len;
+const Reactor = reactor_mod.Reactor;
+const Buffers = reactor_mod.Buffers;
+const dart_bytes = @import("../server.zig").dart_bytes;
+const nowMs = reactor_mod.nowMs;
+const body_store_keep = http.body_store_keep;
+const in_chunk_size = http.in_chunk_size;
+const in_credit = http.in_credit;
+const max_discard = http.max_discard;
+
+/// How long a connection waits for input with its buffers before it gives
+/// them back, in milliseconds. A busy connection never waits that long.
+const rest_after_ms = 1000;
+
+/// How long a lingering close reads and drops what the peer still sends.
+const lingering_close_ms = 1000;
+
+/// The byte runs one send takes from the queue at most.
+const max_iov = 16;
+
+/// One piece of a streamed request body for Dart, which takes it with
+/// relic_read_chunk and frees `ptr` with relic_free.
+pub const Chunk = struct {
+    next: ?*Chunk = null,
+    ptr: ?[*]u8,
+    len: usize,
+    /// The last chunk. `ok` false means the body did not arrive whole.
+    last: bool = false,
+    ok: bool = true,
+    /// What relic_ws_read reports for it, 0 for a body chunk.
+    kind: u8 = 0,
+};
+
+/// A piece of what goes out: up to three byte runs, sent in order, and what
+/// happens once they are all written.
+pub const Seg = struct {
+    next: ?*Seg = null,
+    parts: [3][]const u8 = .{ &.{}, &.{}, &.{} },
+    /// The size line of a chunk on the wire.
+    small: [20]u8 = undefined,
+    /// Bytes from relic_alloc this segment owns, freed once it is written.
+    owned: ?[]u8 = null,
+    /// Made with the reactor's allocator, and destroyed once written.
+    heap: bool = false,
+    mark: Mark = .none,
+
+    fn isEmpty(s: *const Seg) bool {
+        return s.parts[0].len == 0 and s.parts[1].len == 0 and s.parts[2].len == 0;
+    }
+};
+
+pub const Mark = enum {
+    none,
+    /// A chunk of a streamed response is out, which Dart's flow control
+    /// counts.
+    chunk,
+    /// The response is out.
+    response_done,
+    /// A status this side answered with is out, and a lingering close
+    /// follows.
+    linger,
+};
+
+pub const Conn = struct {
+    /// What Dart sees. Dart's pointer to it names the connection.
+    view: ExchangeView = undefined,
+    reactor: *Reactor,
+    stream: zio.net.Stream,
+    /// The connection's place in the reactor's `conns`, which its
+    /// deadlines name.
+    slot: u32 = 0,
+    gen: u32 = 0,
+    stage: Stage = .idle,
+    buffers: ?*Buffers = null,
+    /// What `buffers.read` holds, from `rpos` to `rend`. A head is
+    /// scanned from `rpos`.
+    rpos: u32 = 0,
+    rend: u32 = 0,
+    scan: http.HeadScan = .{ .lines = &.{} },
+    /// Where the next request starts in `buffers.read` once this one is
+    /// answered: past its head and the body bytes that came with it.
+    next_pos: u32 = 0,
+    /// The view's head is in `buffers.read` until the tick that hands it
+    /// to Dart, which copies it, so nothing moves the bytes until then.
+    pinned: bool = false,
+    /// A receive waits for the pin to go.
+    recv_wanted: bool = false,
+    /// An inline request body, and how much of it is in.
+    body_store: std.ArrayListUnmanaged(u8) = .empty,
+    body_got: usize = 0,
+    /// The receive in flight is a watch's, which brings the body's next
+    /// bytes to `buffers.read` at `rend`, not to the store.
+    body_at_rend: bool = false,
+    keep_alive: bool = false,
+
+    /// A streamed request body: how it is framed, where its undecoded
+    /// bytes start in `buffers.read`, and the chunks for Dart.
+    body: Body = .none,
+    body_pos: u32 = 0,
+    pumping: bool = false,
+    /// The response is out, and the unread body is read and dropped so the
+    /// connection can carry the next request.
+    discarding: bool = false,
+    pump_failed: bool = false,
+    in_head: ?*Chunk = null,
+    in_tail: ?*Chunk = null,
+    in_pending: u32 = 0,
+    chunk_buf: ?[]u8 = null,
+    chunk_fill: usize = 0,
+
+    recv: ev.NetRecv = undefined,
+    recv_iov: [1]zio.os.iovec = undefined,
+    send: ev.NetSend = undefined,
+    send_iov: [max_iov]zio.os.iovec_const = undefined,
+    poll: ev.NetPoll = undefined,
+    shut: ev.NetShutdown = undefined,
+    close_op: ev.NetClose = undefined,
+    recv_busy: bool = false,
+    send_busy: bool = false,
+    poll_busy: bool = false,
+    shut_busy: bool = false,
+    /// What the receive in flight was cancelled for.
+    cancel: Cancel = .none,
+
+    /// What goes out, in order.
+    out_head: ?*Seg = null,
+    out_tail: ?*Seg = null,
+    /// The segments of a plain response and of the 100 Continue.
+    seg_head: Seg = .{},
+    seg_body: Seg = .{},
+    seg_end: Seg = .{},
+    seg_continue: Seg = .{},
+
+    /// Dart has the view, from the hand-out until its answer is final.
+    dart_holds: bool = false,
+    /// Counted in the reactor's `active`, from a head to its response.
+    counted_active: bool = false,
+    answer: Answer = .none,
+    resp: Response = .{},
+    /// The response streams through relic_write_chunk, with chunked
+    /// transfer coding when `resp.chunked`.
+    streaming: bool = false,
+    /// Chunks Dart handed over since the last tick, and its end of them.
+    dart_out_head: ?*Seg = null,
+    dart_out_tail: ?*Seg = null,
+    dart_finished: bool = false,
+    dart_finish_ok: bool = false,
+    /// A write of the streamed response failed.
+    out_failed: bool = false,
+    /// Dart asked to hear of the peer hanging up while it holds the view.
+    watch: bool = false,
+    watched: bool = false,
+    /// What the connection does once its response is out.
+    after_send: AfterSend = .next_request,
+
+    /// Listed in the reactor's `ready` or `dirty`.
+    in_ready: bool = false,
+    ready_next: ?*Conn = null,
+    dirty: bool = false,
+    dirty_next: ?*Conn = null,
+
+    /// The receive side's deadline in milliseconds, 0 for none, and what
+    /// it bounds.
+    rx_at: i64 = 0,
+    rx: Rx = .idle,
+    /// Inactivity of the send in flight.
+    tx_at: i64 = 0,
+    /// When an idle connection gives its buffers back.
+    aux_at: i64 = 0,
+    /// The deadline the reactor's heap holds for the connection, 0 for
+    /// none. An earlier one is filed anew, a later one waits for this to
+    /// come up.
+    scheduled: i64 = 0,
+    /// The socket is closed and the connection out of the reactor's live
+    /// count.
+    socket_gone: bool = false,
+    /// Dart may look at the view for good. The reactor frees the
+    /// connection when it is destroyed.
+    keep_memory: bool = false,
+
+    pub const Stage = enum {
+        /// Waiting for the first byte of a request, with a receive in
+        /// flight, or resting on a poll of the socket without buffers.
+        idle,
+        /// Reading a head.
+        head,
+        /// Reading an inline body into `body_store`.
+        body,
+        /// Dart has the request.
+        pending,
+        /// The response is going out.
+        writing,
+        /// Reading and dropping the rest of a body Dart did not read.
+        discarding,
+        /// Reading and dropping what the peer still sends after this side
+        /// shut its send side.
+        lingering,
+        /// Waiting for what is in flight to come back, then for the close.
+        closing,
+        /// The socket is closed. The memory waits for Dart to let go.
+        closed,
+    };
+
+    const Rx = enum { idle, header, body, linger };
+
+    const Cancel = enum { none, rest, deadline, close };
+
+    pub const Answer = enum { none, inline_response, full, abort, stream, hijack, upgrade };
+
+    const AfterSend = enum { next_request, close };
+
+    const Body = union(enum) {
+        none,
+        /// Bytes left of a Content-Length body.
+        length: u64,
+        chunked: http.ChunkedDecoder,
+    };
+
+    /// Takes the new socket into service and waits for its first request.
+    pub fn start(c: *Conn, now: i64) void {
+        if (!c.takeBuffers()) return c.close();
+        c.waitForRequest(now);
+    }
+
+    fn takeBuffers(c: *Conn) bool {
+        if (c.buffers != null) return true;
+        const buffers = c.reactor.takeBuffers() orelse return false;
+        c.buffers = buffers;
+        c.scan = .{ .lines = &buffers.lines };
+        return true;
+    }
+
+    /// Gives the buffers back. Assumes nothing of a request is in them and
+    /// no operation reads into them.
+    fn giveBuffers(c: *Conn) void {
+        const buffers = c.buffers orelse return;
+        c.buffers = null;
+        c.reactor.giveBuffers(buffers);
+    }
+
+    /// Whether the connection waits for a request and has none of one.
+    pub fn isIdle(c: *const Conn) bool {
+        return c.stage == .idle and c.rpos == c.rend;
+    }
+
+    fn waitForRequest(c: *Conn, now: i64) void {
+        const options = c.reactor.server.options;
+        c.stage = .idle;
+        c.scan = .{ .lines = if (c.buffers) |b| &b.lines else &.{} };
+        c.setRx(.idle, options.idle_timeout_ms, now);
+        c.aux_at = now + rest_after_ms;
+        c.schedule();
+        if (c.rpos < c.rend) {
+            // A pipelined request is in already.
+            c.beginHead(now);
+            return c.feedHead(now);
+        }
+        c.readOn();
+    }
+
+    /// Receives more of a head at `rend`, unless a receive from a watch
+    /// is in flight already, which reads there.
+    fn readOn(c: *Conn) void {
+        if (c.recv_busy) return;
+        c.postRecv();
+    }
+
+    fn setRx(c: *Conn, rx: Rx, ms: u32, now: i64) void {
+        c.rx = rx;
+        c.rx_at = if (ms == 0) 0 else now + ms;
+    }
+
+    /// Files the connection's next deadline with the reactor when it is
+    /// earlier than the one the heap has.
+    pub fn schedule(c: *Conn) void {
+        var next: i64 = 0;
+        for ([_]i64{ c.rx_at, c.tx_at, c.aux_at }) |at| {
+            if (at != 0 and (next == 0 or at < next)) next = at;
+        }
+        if (next == 0) return;
+        if (c.scheduled != 0 and c.scheduled <= next) return;
+        c.scheduled = next;
+        c.reactor.fileDeadline(c, next);
+    }
+
+    /// Acts on the deadlines that passed by `now`.
+    pub fn expire(c: *Conn, now: i64) void {
+        if (c.tx_at != 0 and c.tx_at <= now) {
+            c.tx_at = 0;
+            // A peer that takes nothing for the write timeout.
+            return c.sendFailed();
+        }
+        if (c.rx_at != 0 and c.rx_at <= now) {
+            c.rx_at = 0;
+            c.aux_at = 0;
+            if (c.recv_busy) {
+                c.cancel = .deadline;
+                c.reactor.loop.cancel(&c.recv.c);
+            } else if (c.poll_busy) {
+                c.cancel = .deadline;
+                c.reactor.loop.cancel(&c.poll.c);
+            } else {
+                c.close();
+            }
+            return;
+        }
+        if (c.aux_at != 0 and c.aux_at <= now) {
+            c.aux_at = 0;
+            // Quiet for a while: the buffers go back and a poll of the
+            // socket waits in place of the receive.
+            if (c.stage == .idle and c.recv_busy and c.rpos == c.rend and c.cancel == .none) {
+                c.cancel = .rest;
+                c.reactor.loop.cancel(&c.recv.c);
+            }
+        }
+    }
+
+    /// Receives into the free end of `buffers.read`, after moving what is
+    /// in to the front when there is no room at the end.
+    fn postRecv(c: *Conn) void {
+        const buffers = c.buffers.?;
+        const live = if (c.pumping) c.body_pos else c.rpos;
+        if (live == c.rend and !c.pinned) {
+            c.rpos = 0;
+            c.rend = 0;
+            c.body_pos = 0;
+            c.next_pos = 0;
+        } else if (c.rend == buffers.read.len and live > 0 and !c.pinned) {
+            const len = c.rend - live;
+            std.mem.copyForwards(u8, buffers.read[0..len], buffers.read[live..c.rend]);
+            c.rpos -|= live;
+            c.body_pos -|= live;
+            c.next_pos -|= live;
+            c.rend = len;
+        }
+        if (c.rend == buffers.read.len) {
+            // No room while Dart has yet to copy the head. The tick that
+            // hands it over asks for the receive again.
+            c.recv_wanted = true;
+            return;
+        }
+        c.postRecvInto(buffers.read[c.rend..]);
+    }
+
+    fn postRecvInto(c: *Conn, into: []u8) void {
+        std.debug.assert(!c.recv_busy);
+        c.recv = .init(c.stream.socket.handle, .fromSlice(into, &c.recv_iov), .{});
+        c.recv.c.userdata = c;
+        c.recv.c.callback = onRecv;
+        c.recv_busy = true;
+        c.reactor.loop.add(&c.recv.c);
+    }
+
+    fn onRecv(_: *ev.Loop, completion: *ev.Completion) void {
+        const c: *Conn = @ptrCast(@alignCast(completion.userdata.?));
+        c.recv_busy = false;
+        const cancel = c.cancel;
+        c.cancel = .none;
+        const result = c.recv.getResult();
+        c.received(result, cancel);
+        c.settle();
+    }
+
+    fn received(c: *Conn, result: ev.NetRecv.Error!usize, cancel: Cancel) void {
+        if (c.stage == .closing or c.stage == .closed) return;
+        const now = nowMs();
+        if (c.pumping) {
+            const n = result catch |err| {
+                if (err == error.Canceled and cancel == .close) return;
+                // A read that failed or timed out: the peer is gone as far
+                // as the body goes.
+                return c.pumpFailed(true);
+            };
+            if (n == 0) {
+                // EOF before the declared length is a truncated body. A
+                // chunked one that ends early breaks its framing.
+                return c.pumpFailed(c.body == .length);
+            }
+            c.rend += @intCast(n);
+            return c.pumpBody(now);
+        }
+        const n = result catch |err| {
+            if (err != error.Canceled) return c.close();
+            return switch (cancel) {
+                .rest => c.rest(),
+                .deadline => c.timedOut(),
+                .none, .close => c.close(),
+            };
+        };
+        // The deadline passed before the input came, which a receive that
+        // completes ahead of its cancel still brings.
+        if (cancel == .deadline) return c.timedOut();
+        switch (c.stage) {
+            .idle, .head => {
+                if (n == 0) return c.close();
+                c.rend += @intCast(n);
+                if (c.stage == .idle) c.beginHead(now);
+                c.feedHead(now);
+            },
+            .body => {
+                if (n == 0) return c.close();
+                if (c.body_at_rend) {
+                    c.body_at_rend = false;
+                    c.rend += @intCast(n);
+                    c.takeBuffered();
+                } else {
+                    c.body_got += n;
+                }
+                c.setRx(.body, c.reactor.server.options.body_timeout_ms, now);
+                c.schedule();
+                c.readBody();
+            },
+            .pending, .writing => {
+                // The watch for the peer hanging up, or a request
+                // pipelined behind this one, which waits in the buffer.
+                if (n == 0) {
+                    if (c.dart_holds) {
+                        c.view.peer_gone = 1;
+                        c.reactor.postEvent(c);
+                    }
+                    return;
+                }
+                c.rend += @intCast(n);
+            },
+            .lingering => {
+                if (n == 0) return c.close();
+                c.rpos = 0;
+                c.rend = 0;
+                c.postRecv();
+            },
+            .discarding, .closing, .closed => {},
+        }
+    }
+
+    /// The deadline of the receive side passed.
+    fn timedOut(c: *Conn) void {
+        switch (c.stage) {
+            .head, .body => c.statusAndClose("408 Request Timeout"),
+            else => c.close(),
+        }
+    }
+
+    /// Gives the buffers back and waits on a poll of the socket for the
+    /// next request.
+    fn rest(c: *Conn) void {
+        if (c.stage != .idle or c.rpos != c.rend) return c.postRecv();
+        c.giveBuffers();
+        c.poll = .init(c.stream.socket.handle, .recv);
+        c.poll.c.userdata = c;
+        c.poll.c.callback = onPoll;
+        c.poll_busy = true;
+        c.reactor.loop.add(&c.poll.c);
+    }
+
+    fn onPoll(_: *ev.Loop, completion: *ev.Completion) void {
+        const c: *Conn = @ptrCast(@alignCast(completion.userdata.?));
+        c.poll_busy = false;
+        const cancel = c.cancel;
+        c.cancel = .none;
+        const result = c.poll.getResult();
+        c.woken(result, cancel);
+        c.settle();
+    }
+
+    fn woken(c: *Conn, result: ev.NetPoll.Error!void, cancel: Cancel) void {
+        if (c.stage == .closing or c.stage == .closed) return;
+        result catch return c.close();
+        if (cancel != .none) return c.close();
+        if (!c.takeBuffers()) return c.close();
+        c.aux_at = nowMs() + rest_after_ms;
+        c.schedule();
+        c.postRecv();
+    }
+
+    fn beginHead(c: *Conn, now: i64) void {
+        c.stage = .head;
+        c.aux_at = 0;
+        c.setRx(.header, c.reactor.server.options.header_timeout_ms, now);
+        c.schedule();
+        // The request is work from its first byte, which the stats count
+        // as active.
+        _ = c.reactor.shared.idle.fetchSub(1, .monotonic);
+        _ = c.reactor.shared.active.fetchAdd(1, .monotonic);
+        c.counted_active = true;
+    }
+
+    fn feedHead(c: *Conn, now: i64) void {
+        const buffers = c.buffers.?;
+        const bytes = buffers.read[c.rpos..c.rend];
+        const found = c.scan.feed(bytes) catch |err| return switch (err) {
+            error.TooManyHeaders => c.statusAndClose("431 Request Header Fields Too Large"),
+            error.MalformedHead => c.statusAndClose("400 Bad Request"),
+        };
+        const len = found orelse {
+            if (bytes.len == buffers.read.len) return c.statusAndClose("431 Request Header Fields Too Large");
+            return c.readOn();
+        };
+        c.onHead(bytes[0..len], now);
+    }
+
+    fn onHead(c: *Conn, head: []const u8, now: i64) void {
+        const r = c.reactor;
+        const buffers = c.buffers.?;
+        const options = r.server.options;
+        const parsed = http.parseHead(head, c.scan.lines[0..c.scan.count], null, &buffers.slots) catch |err| return switch (err) {
+            error.TooManyHeaders => c.statusAndClose("431 Request Header Fields Too Large"),
+            error.MalformedHead => c.statusAndClose("400 Bad Request"),
+        };
+        const req = parsed.head;
+        const chunked = req.transfer_encoding == .chunked;
+        const content_length = req.content_length;
+        const declared = chunked or content_length != null;
+        // Any method may carry a body, so the declared bytes never stay in
+        // the stream to be read as the next head.
+        if (declared) {
+            if (req.expect) |expect| {
+                if (!std.mem.eql(u8, expect, "100-continue")) return c.statusAndClose("417 Expectation Failed");
+                c.seg_continue = .{ .parts = .{ "HTTP/1.1 100 Continue\r\n\r\n", &.{}, &.{} } };
+                c.pushSeg(&c.seg_continue);
+                c.flush(now);
+            }
+        }
+        const stream_body = chunked or (content_length != null and content_length.? > options.max_inline_body);
+        c.keep_alive = req.keep_alive;
+        const peer = c.stream.socket.address.ip;
+        c.view = .{
+            .method = http.dartMethod(req.method).?,
+            .version = if (req.version == .@"HTTP/1.0") 0 else 1,
+            .keep_alive = @intFromBool(req.keep_alive),
+            .remote_family = if (peer.getFamily() == .ipv4) 4 else 6,
+            .remote_port = peer.getPort(),
+            .local_port = r.server.bound_port.load(.acquire),
+            .remote_addr = peerBytes(peer),
+            .head = head.ptr,
+            .head_len = @intCast(head.len),
+            .target_off = http.off(head, req.target),
+            .target_len = @intCast(req.target.len),
+            .header_count = parsed.count,
+            .headers = &buffers.slots,
+            .body = null,
+            .body_len = if (stream_body) content_length orelse 0 else 0,
+            .body_streamed = @intFromBool(stream_body),
+            .scratch = &buffers.write,
+            .scratch_cap = buffers.write.len,
+        };
+        const body_start = c.rpos + @as(u32, @intCast(head.len));
+        c.next_pos = body_start;
+        if (stream_body) {
+            if (r.stop) return c.statusAndClose("503 Service Unavailable");
+            c.body = if (chunked) .{ .chunked = .{} } else .{ .length = content_length.? };
+            c.body_pos = body_start;
+            c.pumping = true;
+            c.pump_failed = false;
+            c.handOut();
+            return c.pumpBody(now);
+        }
+        const length = content_length orelse 0;
+        if (length == 0) return c.handOut();
+        // The bytes of the body that came with the head, then the rest
+        // straight into the store.
+        c.body_store.clearRetainingCapacity();
+        _ = c.body_store.addManyAsSlice(r.gpa, @intCast(length)) catch return c.close();
+        c.next_pos = body_start;
+        c.body_got = 0;
+        c.takeBuffered();
+        c.stage = .body;
+        c.setRx(.body, options.body_timeout_ms, now);
+        c.schedule();
+        c.readBody();
+    }
+
+    /// Copies the bytes `buffers.read` holds from `next_pos` on into the
+    /// body store, as far as the body goes, and moves `next_pos` past
+    /// them.
+    fn takeBuffered(c: *Conn) void {
+        const into = c.body_store.items[c.body_got..];
+        const have: usize = @min(c.rend - c.next_pos, into.len);
+        @memcpy(into[0..have], c.buffers.?.read[c.next_pos..][0..have]);
+        c.next_pos += @intCast(have);
+        c.body_got += have;
+    }
+
+    fn readBody(c: *Conn) void {
+        const items = c.body_store.items;
+        if (c.body_got < items.len) {
+            // The receive of a watch on the request before this one reads
+            // on, as it does for a head. See readOn.
+            c.body_at_rend = c.recv_busy;
+            if (c.recv_busy) return;
+            return c.postRecvInto(items[c.body_got..]);
+        }
+        c.view.body = items.ptr;
+        c.view.body_len = items.len;
+        c.handOut();
+    }
+
+    /// Hands the request to Dart through the reactor's ready list.
+    fn handOut(c: *Conn) void {
+        const r = c.reactor;
+        c.rx_at = 0;
+        c.aux_at = 0;
+        if (r.stop) return c.statusAndClose("503 Service Unavailable");
+        c.stage = .pending;
+        c.dart_holds = true;
+        c.pinned = true;
+        c.watch = false;
+        c.watched = false;
+        c.answer = .none;
+        c.streaming = false;
+        c.resp.chunked = false;
+        c.dart_finished = false;
+        c.out_failed = false;
+        c.in_ready = true;
+        r.ready.push(c);
+    }
+
+    /// Decodes what is buffered of a streamed body into chunks for Dart,
+    /// as far as Dart's credit goes, and receives more when it runs out.
+    fn pumpBody(c: *Conn, now: i64) void {
+        const buffers = c.buffers.?;
+        while (true) {
+            if (!c.discarding and c.in_pending >= in_credit) {
+                // The body timeout bounds reading, not Dart.
+                c.rx_at = 0;
+                return;
+            }
+            if (c.bodyDone()) return c.bodyFinished(now);
+            if (c.body_pos == c.rend) return c.postBodyRecv(now);
+            var input = buffers.read[c.body_pos..c.rend];
+            if (!c.discarding) {
+                if (c.chunk_buf == null) {
+                    c.chunk_buf = dart_bytes.alloc(u8, in_chunk_size) catch return c.pumpFailed(false);
+                    c.chunk_fill = 0;
+                }
+                // Data goes to the chunk only as far as it has room.
+                if (c.inData()) input = input[0..@min(input.len, in_chunk_size - c.chunk_fill)];
+            }
+            const step: http.ChunkedDecoder.Step = switch (c.body) {
+                .none => unreachable,
+                .length => |*left| blk: {
+                    const n: usize = @intCast(@min(left.*, input.len));
+                    left.* -= n;
+                    break :blk .{ .consumed = n, .data = n };
+                },
+                .chunked => |*d| d.step(input, &buffers.lines) catch return c.pumpFailed(false),
+            };
+            if (step.data != 0 and !c.discarding) {
+                @memcpy(c.chunk_buf.?[c.chunk_fill..][0..step.data], input[0..step.data]);
+                c.chunk_fill += step.data;
+            }
+            c.body_pos += @intCast(step.consumed);
+            if (!c.discarding and c.chunk_fill == in_chunk_size) c.pushChunk();
+            if (step.consumed == 0 and !c.bodyDone()) {
+                // The framing needs more than is buffered.
+                if (c.body_pos == 0 and c.rend == buffers.read.len) return c.pumpFailed(false);
+                return c.postBodyRecv(now);
+            }
+        }
+    }
+
+    fn inData(c: *const Conn) bool {
+        return switch (c.body) {
+            .none => false,
+            .length => true,
+            .chunked => |d| d.state == .data,
+        };
+    }
+
+    fn bodyDone(c: *const Conn) bool {
+        return switch (c.body) {
+            .none => true,
+            .length => |left| left == 0,
+            .chunked => |d| d.state == .done,
+        };
+    }
+
+    /// Receives more of a streamed body under the body timeout, unless
+    /// a receive from a watch is in flight already, which reads there.
+    fn postBodyRecv(c: *Conn, now: i64) void {
+        c.setRx(.body, c.reactor.server.options.body_timeout_ms, now);
+        c.schedule();
+        if (c.recv_busy) return;
+        c.postRecv();
+    }
+
+    /// Hands the chunk being filled to Dart.
+    fn pushChunk(c: *Conn) void {
+        const buf = c.chunk_buf orelse return;
+        c.chunk_buf = null;
+        const fill = c.chunk_fill;
+        c.chunk_fill = 0;
+        if (fill == 0) return dart_bytes.free(buf);
+        // A chunk's buffer is as long as its data.
+        const data = dart_bytes.realloc(buf, fill) catch {
+            dart_bytes.free(buf);
+            return c.pumpFailed(false);
+        };
+        c.pushInbound(.{ .ptr = data.ptr, .len = fill });
+    }
+
+    fn pushInbound(c: *Conn, chunk: Chunk) void {
+        const record = c.reactor.gpa.create(Chunk) catch {
+            if (chunk.ptr) |p| dart_bytes.free(p[0..chunk.len]);
+            return;
+        };
+        record.* = chunk;
+        record.next = null;
+        if (c.in_tail) |t| t.next = record else c.in_head = record;
+        c.in_tail = record;
+        c.in_pending += 1;
+        c.reactor.postEvent(c);
+    }
+
+    /// Takes the next inbound chunk for Dart.
+    pub fn popInbound(c: *Conn) ?*Chunk {
+        const chunk = c.in_head orelse return null;
+        c.in_head = chunk.next;
+        if (c.in_head == null) c.in_tail = null;
+        c.in_pending -= 1;
+        return chunk;
+    }
+
+    fn freeInbound(c: *Conn) void {
+        while (c.popInbound()) |chunk| {
+            if (chunk.ptr) |p| dart_bytes.free(p[0..chunk.len]);
+            c.reactor.gpa.destroy(chunk);
+        }
+        c.in_pending = 0;
+        if (c.chunk_buf) |buf| dart_bytes.free(buf);
+        c.chunk_buf = null;
+        c.chunk_fill = 0;
+    }
+
+    /// The body is in. Dart gets what is left and the end, and a response
+    /// that is out already lets the connection go on.
+    fn bodyFinished(c: *Conn, now: i64) void {
+        c.pumping = false;
+        c.body = .none;
+        c.rx_at = 0;
+        c.next_pos = c.body_pos;
+        if (c.discarding) {
+            c.discarding = false;
+            return c.afterResponse(now);
+        }
+        c.pushChunk();
+        c.pushInbound(.{ .ptr = null, .len = 0, .last = true, .ok = true });
+    }
+
+    /// The body did not arrive whole. Dart hears of it through a failed
+    /// last chunk, and of the peer gone when `peer_gone`.
+    fn pumpFailed(c: *Conn, peer_gone: bool) void {
+        c.pumping = false;
+        c.pump_failed = true;
+        c.body = .none;
+        c.rx_at = 0;
+        if (c.discarding) return c.close();
+        if (peer_gone) c.view.peer_gone = 1;
+        c.endBodyShort();
+    }
+
+    /// Drops the chunk being filled and hands Dart a failed last chunk,
+    /// which posts the event.
+    fn endBodyShort(c: *Conn) void {
+        if (c.chunk_buf) |buf| dart_bytes.free(buf);
+        c.chunk_buf = null;
+        c.chunk_fill = 0;
+        c.pushInbound(.{ .ptr = null, .len = 0, .last = true, .ok = false });
+    }
+
+    /// Applies what Dart did to the connection since the last tick.
+    pub fn applyDart(c: *Conn, now: i64) void {
+        const answer = c.answer;
+        c.answer = .none;
+        // A closed socket waits in the loop for its close to come back,
+        // and its descriptor may already be another connection's.
+        if (c.socket_gone or c.stage == .closing or c.stage == .closed) return c.applyDartGone(answer);
+        switch (answer) {
+            .none => {},
+            .abort => {
+                c.dart_holds = false;
+                c.freeResponse();
+                c.dropDartOutput();
+                return c.close();
+            },
+            .inline_response => {
+                c.dart_holds = false;
+                const buffers = c.buffers.?;
+                const len = c.resp.inline_len;
+                c.stampDate(buffers.write[0..len]);
+                c.seg_head = .{ .parts = .{ buffers.write[0..len], &.{}, &.{} }, .mark = .response_done };
+                c.startResponse(now);
+                c.pushSeg(&c.seg_head);
+            },
+            .full => {
+                c.dart_holds = false;
+                c.startResponse(now);
+                c.pushResponseHead(.none);
+                const body = c.resp.body;
+                c.resp.body = null;
+                if (body) |p| {
+                    const bytes = p[0..@intCast(c.resp.body_len)];
+                    c.seg_body = .{ .parts = .{ bytes, &.{}, &.{} }, .owned = bytes, .mark = .response_done };
+                    c.pushSeg(&c.seg_body);
+                } else {
+                    c.seg_head.mark = .response_done;
+                }
+            },
+            .stream => {
+                c.startResponse(now);
+                c.streaming = true;
+                c.pushResponseHead(.none);
+            },
+            // Not served yet: Dart hears the connection is gone, and the
+            // memory stays until destroy, since Dart may still look at the
+            // view.
+            .hijack, .upgrade => {
+                c.dart_holds = false;
+                c.reactor.postLastEvent(c);
+                c.keep_memory = true;
+                c.freeResponse();
+                return c.close();
+            },
+        }
+        if (c.streaming) c.moveDartOutput();
+        if (c.stage == .closing or c.stage == .closed) return;
+        c.flush(now);
+        if (c.recv_wanted and !c.pinned) {
+            c.recv_wanted = false;
+            if (!c.pumping and !c.recv_busy) c.postRecv();
+        }
+        if (c.pumping and !c.recv_busy) c.pumpBody(now);
+        if (c.watch and !c.watched) c.startWatch();
+    }
+
+    /// Dart answered or wrote to a connection that is gone. What it handed
+    /// over is freed, and so is the connection once Dart lets go.
+    fn applyDartGone(c: *Conn, answer: Answer) void {
+        switch (answer) {
+            .none => {},
+            // The stream fails at once, as one whose write failed.
+            .stream => c.failDartOutput(),
+            else => c.dart_holds = false,
+        }
+        // A watch Dart asked for after the close hears of it at once.
+        if (c.watch and !c.watched) {
+            c.watched = true;
+            c.reactor.postEvent(c);
+        }
+        c.freeResponse();
+        c.dropDartOutput();
+        if (c.dart_finished) c.dart_holds = false;
+        if (c.socket_gone and !c.dart_holds and !c.in_ready) c.free();
+    }
+
+    /// Tells Dart that the response it streams cannot go out, once.
+    fn failDartOutput(c: *Conn) void {
+        if (c.view.write_failed != 0) return;
+        c.view.write_failed = 1;
+        c.reactor.postEvent(c);
+    }
+
+    fn startResponse(c: *Conn, now: i64) void {
+        _ = now;
+        c.stage = .writing;
+        c.after_send = if (!c.keep_alive or c.resp.close_after or c.reactor.stop) .close else .next_request;
+    }
+
+    /// Queues the head Dart handed over, its Date stamped, as the first
+    /// segment of the response.
+    fn pushResponseHead(c: *Conn, mark: Mark) void {
+        const p = c.resp.head orelse return;
+        c.resp.head = null;
+        const owned = p[0..c.resp.head_cap];
+        const head = p[0..c.resp.head_len];
+        c.stampDate(head);
+        c.seg_head = .{ .parts = .{ head, &.{}, &.{} }, .owned = owned, .mark = mark };
+        c.pushSeg(&c.seg_head);
+    }
+
+    /// Moves the chunks Dart handed over to what goes out, and the end of
+    /// the response once Dart finished it.
+    fn moveDartOutput(c: *Conn) void {
+        while (c.dart_out_head) |s| {
+            c.dart_out_head = s.next;
+            if (c.dart_out_head == null) c.dart_out_tail = null;
+            if (c.out_failed) {
+                c.releaseSeg(s);
+            } else {
+                c.pushSeg(s);
+            }
+        }
+        if (!c.dart_finished) return;
+        c.dart_finished = false;
+        c.dart_holds = false;
+        c.streaming = false;
+        if (!c.dart_finish_ok or c.out_failed) return c.close();
+        c.seg_end = .{
+            .parts = .{ if (c.resp.chunked) "0\r\n\r\n" else &.{}, &.{}, &.{} },
+            .mark = .response_done,
+        };
+        c.pushSeg(&c.seg_end);
+    }
+
+    /// A chunk Dart hands over for its streamed response. False when it
+    /// could not be taken, and `data` stays Dart's.
+    pub fn dartChunk(c: *Conn, data: [*]u8, len: usize) bool {
+        const s = c.reactor.gpa.create(Seg) catch return false;
+        const bytes = data[0..len];
+        s.* = .{ .owned = bytes, .heap = true, .mark = .chunk };
+        if (c.resp.chunked) {
+            const line = std.fmt.bufPrint(&s.small, "{x}\r\n", .{len}) catch unreachable;
+            s.parts = .{ line, bytes, "\r\n" };
+        } else {
+            s.parts = .{ bytes, &.{}, &.{} };
+        }
+        if (c.dart_out_tail) |t| t.next = s else c.dart_out_head = s;
+        c.dart_out_tail = s;
+        c.reactor.markDirty(c);
+        return true;
+    }
+
+    fn dropDartOutput(c: *Conn) void {
+        while (c.dart_out_head) |s| {
+            c.dart_out_head = s.next;
+            c.releaseSeg(s);
+        }
+        c.dart_out_tail = null;
+    }
+
+    /// Reads the socket while Dart holds the view. EOF tells Dart the
+    /// peer hung up. Data is a pipelined request, which stays buffered.
+    fn startWatch(c: *Conn) void {
+        c.watched = true;
+        if (c.stage != .pending or c.recv_busy or c.pumping) return;
+        const buffers = c.buffers orelse return;
+        if (c.rend == buffers.read.len) return;
+        c.postRecvInto(buffers.read[c.rend..]);
+    }
+
+    /// Copies the reactor's Date over the value Dart left in `head`.
+    fn stampDate(c: *Conn, head: []u8) void {
+        const at = c.view.date_off;
+        if (at == 0) return;
+        const end = at + http_date_len;
+        if (end <= head.len) @memcpy(head[at..end], &c.reactor.date.text);
+    }
+
+    fn pushSeg(c: *Conn, s: *Seg) void {
+        s.next = null;
+        if (c.out_tail) |t| t.next = s else c.out_head = s;
+        c.out_tail = s;
+    }
+
+    fn popSeg(c: *Conn) ?*Seg {
+        const s = c.out_head orelse return null;
+        c.out_head = s.next;
+        if (c.out_head == null) c.out_tail = null;
+        return s;
+    }
+
+    fn releaseSeg(c: *Conn, s: *Seg) void {
+        if (s.owned) |bytes| dart_bytes.free(bytes);
+        s.owned = null;
+        if (s.heap) c.reactor.gpa.destroy(s);
+    }
+
+    fn dropQueue(c: *Conn) void {
+        while (c.popSeg()) |s| c.releaseSeg(s);
+    }
+
+    /// Sends what is queued, unless a send is in flight.
+    fn flush(c: *Conn, now: i64) void {
+        if (c.send_busy) return;
+        // Segments with nothing to write only carry their mark.
+        while (c.out_head) |s| {
+            if (!s.isEmpty()) break;
+            _ = c.popSeg();
+            const mark = s.mark;
+            c.releaseSeg(s);
+            c.fireMark(mark, now);
+            // A mark may have flushed already.
+            if (c.stage == .closing or c.stage == .closed or c.send_busy) return;
+        }
+        if (c.out_head == null) return;
+        var n: usize = 0;
+        var next = c.out_head;
+        gather: while (next) |s| : (next = s.next) {
+            for (s.parts) |part| {
+                if (part.len == 0) continue;
+                if (n == max_iov) break :gather;
+                c.send_iov[n] = zio.os.iovecConstFromSlice(part);
+                n += 1;
+            }
+        }
+        const ms = c.reactor.server.options.write_timeout_ms;
+        c.tx_at = if (ms == 0) 0 else now + ms;
+        c.schedule();
+        c.send = .init(c.stream.socket.handle, .{ .iovecs = c.send_iov[0..n] }, .{});
+        c.send.c.userdata = c;
+        c.send.c.callback = onSend;
+        c.send_busy = true;
+        c.reactor.loop.add(&c.send.c);
+    }
+
+    fn onSend(_: *ev.Loop, completion: *ev.Completion) void {
+        const c: *Conn = @ptrCast(@alignCast(completion.userdata.?));
+        c.send_busy = false;
+        const result = c.send.getResult();
+        c.sent(result);
+        c.settle();
+    }
+
+    fn sent(c: *Conn, result: ev.NetSend.Error!usize) void {
+        if (c.stage == .closing or c.stage == .closed) return;
+        const n = result catch return c.sendFailed();
+        const now = nowMs();
+        c.tx_at = 0;
+        var left = n;
+        while (c.out_head) |s| {
+            for (&s.parts) |*part| {
+                const k = @min(left, part.len);
+                part.* = part.*[k..];
+                left -= k;
+            }
+            if (!s.isEmpty()) break;
+            _ = c.popSeg();
+            const mark = s.mark;
+            c.releaseSeg(s);
+            c.fireMark(mark, now);
+            if (c.stage == .closing or c.stage == .closed) return;
+        }
+        c.flush(now);
+    }
+
+    fn fireMark(c: *Conn, mark: Mark, now: i64) void {
+        switch (mark) {
+            .none => {},
+            .chunk => {
+                c.view.chunks_written += 1;
+                c.reactor.postEvent(c);
+            },
+            .response_done => c.responseSent(now),
+            .linger => c.linger(),
+        }
+    }
+
+    /// A send failed or stalled past the write timeout. Dart hears of it
+    /// on a streamed response, and the connection ends.
+    fn sendFailed(c: *Conn) void {
+        if (c.streaming and c.dart_holds and !c.out_failed) {
+            c.out_failed = true;
+            c.view.write_failed = 1;
+            c.reactor.postEvent(c);
+        }
+        // The queue goes once the send in flight is back, in settle.
+        c.close();
+    }
+
+    /// The response is out. A body Dart did not finish reading is drained
+    /// to keep the connection, or the connection ends with a lingering
+    /// close.
+    fn responseSent(c: *Conn, now: i64) void {
+        c.freeInbound();
+        if (c.pumping) {
+            if (c.after_send == .next_request and c.body == .length and c.body.length <= max_discard) {
+                c.discarding = true;
+                c.stage = .discarding;
+                if (!c.recv_busy) c.pumpBody(now);
+                return;
+            }
+            c.pumping = false;
+            c.body = .none;
+            return c.linger();
+        }
+        if (c.pump_failed) {
+            c.pump_failed = false;
+            return c.close();
+        }
+        c.afterResponse(now);
+    }
+
+    fn afterResponse(c: *Conn, now: i64) void {
+        c.endRequest();
+        switch (c.after_send) {
+            .close => c.close(),
+            .next_request => {
+                if (c.reactor.stop) return c.close();
+                c.rpos = c.next_pos;
+                c.waitForRequest(now);
+            },
+        }
+    }
+
+    /// The stats count the connection as waiting again, and a body store
+    /// grown past body_store_keep goes back.
+    fn endRequest(c: *Conn) void {
+        if (c.body_store.capacity > body_store_keep) c.body_store.clearAndFree(c.reactor.gpa);
+        c.countWaiting();
+    }
+
+    /// The stats count the connection as waiting again.
+    fn countWaiting(c: *Conn) void {
+        if (!c.counted_active) return;
+        c.counted_active = false;
+        _ = c.reactor.shared.active.fetchSub(1, .monotonic);
+        _ = c.reactor.shared.idle.fetchAdd(1, .monotonic);
+    }
+
+    fn freeResponse(c: *Conn) void {
+        if (c.resp.head) |p| dart_bytes.free(p[0..c.resp.head_cap]);
+        if (c.resp.body) |p| dart_bytes.free(p[0..@intCast(c.resp.body_len)]);
+        c.resp.head = null;
+        c.resp.body = null;
+        c.resp.head_len = 0;
+        c.resp.head_cap = 0;
+        c.resp.body_len = 0;
+        c.resp.inline_len = 0;
+        c.resp.close_after = false;
+    }
+
+    /// Answers with a status to a peer that may still be sending, then
+    /// closes the way a lingering close does.
+    fn statusAndClose(c: *Conn, comptime status: []const u8) void {
+        const text = "HTTP/1.1 " ++ status ++ "\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
+        c.rx_at = 0;
+        c.aux_at = 0;
+        c.pumping = false;
+        c.body = .none;
+        c.stage = .writing;
+        c.seg_head = .{ .parts = .{ text, &.{}, &.{} }, .mark = .linger };
+        c.pushSeg(&c.seg_head);
+        c.flush(nowMs());
+    }
+
+    /// Shuts the send side, then reads and drops what the peer still
+    /// sends until it hangs up or a second passes. A plain close with
+    /// unread input resets the connection, and the peer can then lose what
+    /// was just written to it.
+    fn linger(c: *Conn) void {
+        c.endRequest();
+        if (c.buffers == null) return c.close();
+        c.shut = .init(c.stream.socket.handle, .send);
+        c.shut.c.userdata = c;
+        c.shut.c.callback = onShutdown;
+        c.shut_busy = true;
+        c.stage = .lingering;
+        c.reactor.loop.add(&c.shut.c);
+    }
+
+    fn onShutdown(_: *ev.Loop, completion: *ev.Completion) void {
+        const c: *Conn = @ptrCast(@alignCast(completion.userdata.?));
+        c.shut_busy = false;
+        const result = c.shut.getResult();
+        c.shutDown(result);
+        c.settle();
+    }
+
+    fn shutDown(c: *Conn, result: ev.NetShutdown.Error!void) void {
+        if (c.stage == .closing or c.stage == .closed) return;
+        result catch return c.close();
+        const now = nowMs();
+        c.rx = .linger;
+        c.rx_at = now + lingering_close_ms;
+        c.schedule();
+        if (c.recv_busy) return;
+        c.rpos = 0;
+        c.rend = 0;
+        c.postRecv();
+    }
+
+    /// Ends the connection: cancels what is in flight, and closes the
+    /// socket once every completion is back.
+    pub fn close(c: *Conn) void {
+        if (c.stage == .closing or c.stage == .closed) return;
+        c.stage = .closing;
+        c.rx_at = 0;
+        c.tx_at = 0;
+        c.aux_at = 0;
+        if (c.dart_holds) c.tellDartGone();
+        c.pumping = false;
+        // The body store stays until free, since a receive may still be
+        // writing into it.
+        c.countWaiting();
+        const loop = &c.reactor.loop;
+        if (c.recv_busy) {
+            c.cancel = .close;
+            loop.cancel(&c.recv.c);
+        }
+        if (c.send_busy) loop.cancel(&c.send.c);
+        if (c.poll_busy) loop.cancel(&c.poll.c);
+        if (c.shut_busy) loop.cancel(&c.shut.c);
+        c.settle();
+    }
+
+    /// Tells Dart, which holds the request, that the connection ended:
+    /// `cancelled` completes, the body it reads ends short, and the
+    /// response it streams fails. Dart still answers, which frees the
+    /// connection.
+    fn tellDartGone(c: *Conn) void {
+        c.view.peer_gone = 1;
+        if (c.streaming and !c.out_failed) {
+            c.out_failed = true;
+            c.view.write_failed = 1;
+        }
+        if (c.pumping and !c.discarding) return c.endBodyShort();
+        c.reactor.postEvent(c);
+    }
+
+    /// Closes the socket once a closing connection has nothing in flight.
+    fn settle(c: *Conn) void {
+        if (c.stage != .closing) return;
+        if (c.recv_busy or c.send_busy or c.poll_busy or c.shut_busy) return;
+        c.stage = .closed;
+        c.dropQueue();
+        c.close_op = .init(c.stream.socket.handle);
+        c.close_op.c.userdata = c;
+        c.close_op.c.callback = onClose;
+        c.reactor.loop.add(&c.close_op.c);
+    }
+
+    fn onClose(_: *ev.Loop, completion: *ev.Completion) void {
+        const c: *Conn = @ptrCast(@alignCast(completion.userdata.?));
+        c.closed();
+    }
+
+    /// The socket is closed. The connection goes once Dart has let go.
+    fn closed(c: *Conn) void {
+        const r = c.reactor;
+        // Dart may still read the view and take chunks until it lets go.
+        if (!c.dart_holds) {
+            c.freeInbound();
+            c.giveBuffers();
+        }
+        _ = r.shared.idle.fetchSub(1, .monotonic);
+        _ = r.shared.connections.fetchSub(1, .monotonic);
+        c.socket_gone = true;
+        if (c.keep_memory) {
+            // Out of the live count, and left in its slot for destroy.
+            r.live -= 1;
+            return;
+        }
+        r.detach(c);
+        if (!c.dart_holds and !c.dirty and !c.in_ready) c.free();
+    }
+
+    /// Frees what is left of a connection whose socket is gone. The
+    /// reactor's last word on one the loop never gave back.
+    pub fn release(c: *Conn) void {
+        // Destroy: the loop did not give the close back in time.
+        if (!c.socket_gone) c.reactor.detach(c);
+        c.free();
+    }
+
+    fn free(c: *Conn) void {
+        const r = c.reactor;
+        c.freeResponse();
+        c.dropQueue();
+        c.dropDartOutput();
+        c.freeInbound();
+        c.giveBuffers();
+        c.body_store.deinit(r.gpa);
+        r.gpa.destroy(c);
+    }
+};

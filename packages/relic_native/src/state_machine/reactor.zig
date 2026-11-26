@@ -1,0 +1,369 @@
+//! One reactor per isolate: a zio.ev loop, the connections on it, and the
+//! waiter thread that wakes the isolate. Dart drives it through
+//! relic_reactor_tick on whatever thread the isolate runs on. A tick
+//! applies what Dart answered since the last one, polls the loop once,
+//! which runs the connections' completions, and hands out the exchanges
+//! that became ready. On io_uring the answers of a whole batch and the
+//! reads they lead to reach the kernel in that one poll.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const zio = @import("zio");
+const dart = @import("dart_dl");
+const abi = @import("../abi.zig");
+const http = @import("../http.zig");
+const server = @import("server.zig");
+const Events = @import("../reactor.zig").Events;
+const Date = @import("../reactor.zig").Date;
+const SparePool = @import("../reactor.zig").SparePool;
+const kept_spare_buffers = @import("../reactor.zig").kept_spare_buffers;
+const trim_spare_ms = @import("../reactor.zig").trim_spare_ms;
+pub const nowMs = @import("../reactor.zig").nowMs;
+const Conn = @import("conn.zig").Conn;
+
+const ExchangeView = abi.ExchangeView;
+const HeaderSlot = abi.HeaderSlot;
+const TickResult = abi.TickResult;
+const Server = server.Server;
+const Incoming = @import("../server.zig").Incoming;
+const Shared = @import("../server.zig").Shared;
+
+/// What a connection reads, parses and writes in while it has a request
+/// to read or a response to write. An idle connection gives them back.
+pub const Buffers = struct {
+    /// In the reactor's `spare` pool while no connection holds them.
+    spare: std.SinglyLinkedList.Node = .{},
+    /// The socket's read buffer. A request head stays where it was read,
+    /// and Dart copies it when it takes the exchange.
+    read: [http.max_head]u8 = undefined,
+    /// The socket's write buffer. Dart writes a small response into it
+    /// directly.
+    write: [16 * 1024]u8 = undefined,
+    slots: [http.max_headers]HeaderSlot = undefined,
+    lines: [http.max_headers + 2]http.Line = undefined,
+};
+
+/// A connection's next deadline, in the reactor's heap. `gen` tells a
+/// connection from the one that held the slot before it.
+const Deadline = struct {
+    at: i64,
+    slot: u32,
+    gen: u32,
+
+    fn order(_: void, a: Deadline, b: Deadline) std.math.Order {
+        return std.math.order(a.at, b.at);
+    }
+};
+
+/// An intrusive FIFO of connections, through the field `field` of Conn.
+fn ConnFifo(comptime field: []const u8) type {
+    return struct {
+        head: ?*Conn = null,
+        tail: ?*Conn = null,
+
+        const Self = @This();
+
+        pub fn push(self: *Self, c: *Conn) void {
+            @field(c, field) = null;
+            if (self.tail) |t| @field(t, field) = c else self.head = c;
+            self.tail = c;
+        }
+
+        pub fn pop(self: *Self) ?*Conn {
+            const c = self.head orelse return null;
+            self.head = @field(c, field);
+            if (self.head == null) self.tail = null;
+            return c;
+        }
+
+        pub fn isEmpty(self: *const Self) bool {
+            return self.head == null;
+        }
+    };
+}
+
+pub const Reactor = struct {
+    gpa: std.mem.Allocator,
+    server: *Server,
+    shared: Shared = .{},
+    loop: zio.ev.Loop = undefined,
+    /// Exchanges a handler has not seen yet.
+    ready: ConnFifo("ready_next") = .{},
+    /// Connections Dart answered or asked something of since the last
+    /// tick, which applies it.
+    dirty: ConnFifo("dirty_next") = .{},
+    events: Events = .{},
+    stop: bool = false,
+    /// Destroy is taking the connections down.
+    destroying: bool = false,
+    /// Every open connection by slot, which a deadline names.
+    conns: std.ArrayListUnmanaged(?*Conn) = .empty,
+    free_slots: std.ArrayListUnmanaged(u32) = .empty,
+    next_gen: u32 = 0,
+    /// The connections in `conns`.
+    live: u32 = 0,
+    deadlines: std.PriorityQueue(Deadline, void, Deadline.order) = .empty,
+    date: Date = .{},
+    /// Where Buffers come from, the server's `buffers_gpa`.
+    buffers_gpa: std.mem.Allocator,
+    spare: SparePool(Buffers) = .{},
+    next_trim_ms: i64 = 0,
+
+    /// Buffers for a connection, from the spare ones when there are any.
+    pub fn takeBuffers(self: *Reactor) ?*Buffers {
+        if (self.spare.take()) |buffers| return buffers;
+        return self.buffers_gpa.create(Buffers) catch null;
+    }
+
+    fn destroyBuffers(self: *Reactor, buffers: *Buffers) void {
+        self.buffers_gpa.destroy(buffers);
+    }
+
+    pub fn giveBuffers(self: *Reactor, buffers: *Buffers) void {
+        self.spare.give(buffers);
+    }
+
+    fn trimSpareBuffers(self: *Reactor, keep: u32) void {
+        self.spare.trim(keep, self, destroyBuffers);
+    }
+
+    /// Lists `c` for the next tick to apply what Dart did to it.
+    pub fn markDirty(self: *Reactor, c: *Conn) void {
+        if (c.dirty) return;
+        c.dirty = true;
+        self.dirty.push(c);
+    }
+
+    pub fn postEvent(self: *Reactor, c: *Conn) void {
+        self.events.post(self.gpa, &c.view);
+    }
+
+    /// The last event of a WebSocket or hijacked connection. The low bit
+    /// tells Dart not to look at the view.
+    pub fn postLastEvent(self: *Reactor, c: *Conn) void {
+        self.events.postLast(self.gpa, &c.view);
+    }
+
+    /// Files `c`'s deadline at `at`, under its slot and generation.
+    pub fn fileDeadline(self: *Reactor, c: *Conn, at: i64) void {
+        self.deadlines.push(self.gpa, .{ .at = at, .slot = c.slot, .gen = c.gen }) catch {};
+    }
+
+    /// A slot in `conns` for `c`.
+    fn attach(self: *Reactor, c: *Conn) !void {
+        self.next_gen +%= 1;
+        c.gen = self.next_gen;
+        if (self.free_slots.pop()) |slot| {
+            c.slot = slot;
+            self.conns.items[slot] = c;
+        } else {
+            c.slot = @intCast(self.conns.items.len);
+            try self.conns.append(self.gpa, c);
+        }
+        self.live += 1;
+    }
+
+    /// Frees `c`'s slot. Its deadlines left in the heap name a generation
+    /// no connection has.
+    pub fn detach(self: *Reactor, c: *Conn) void {
+        self.conns.items[c.slot] = null;
+        self.free_slots.append(self.gpa, c.slot) catch {};
+        self.live -= 1;
+    }
+
+    /// Starts a connection for every socket the acceptor handed over.
+    fn takeIncoming(self: *Reactor, now: i64) void {
+        while (self.shared.incoming.pop()) |node| {
+            const inc: *Incoming = @fieldParentPtr("node", node);
+            const stream = inc.stream;
+            self.gpa.destroy(inc);
+            if (builtin.os.tag == .windows and !self.bindToPort(stream)) {
+                self.refuse(stream);
+                continue;
+            }
+            const c = self.gpa.create(Conn) catch {
+                self.refuse(stream);
+                continue;
+            };
+            c.* = .{ .reactor = self, .stream = stream };
+            self.attach(c) catch {
+                self.gpa.destroy(c);
+                self.refuse(stream);
+                continue;
+            };
+            _ = self.shared.idle.fetchAdd(1, .monotonic);
+            c.start(now);
+        }
+    }
+
+    /// Binds an accepted socket to the loop's completion port, on IOCP,
+    /// where the acceptor's plain accept left it unbound.
+    fn bindToPort(self: *Reactor, stream: zio.net.Stream) bool {
+        const windows = zio.os.windows;
+        const port: windows.HANDLE = @ptrCast(self.shared.waiter.host_handle orelse return false);
+        return windows.CreateIoCompletionPort(@ptrCast(stream.socket.handle), port, 0, 0) == port;
+    }
+
+    /// Closes a socket no connection could be made for. It was never on
+    /// the loop.
+    fn refuse(self: *Reactor, stream: zio.net.Stream) void {
+        _ = self.shared.connections.fetchSub(1, .monotonic);
+        zio.os.net.close(stream.socket.handle);
+    }
+
+    fn applyDirty(self: *Reactor, now: i64) void {
+        while (self.dirty.pop()) |c| {
+            c.dirty = false;
+            c.applyDart(now);
+        }
+    }
+
+    /// Acts on every deadline that passed by `now`.
+    fn expireDeadlines(self: *Reactor, now: i64) void {
+        while (self.deadlines.peek()) |d| {
+            if (d.at > now) break;
+            _ = self.deadlines.pop();
+            const c = self.conns.items[d.slot] orelse continue;
+            if (c.gen != d.gen or c.scheduled != d.at) continue;
+            c.scheduled = 0;
+            c.expire(now);
+            c.schedule();
+        }
+    }
+
+    /// The earliest deadline in the heap, in milliseconds, or null.
+    fn nextDeadline(self: *Reactor) ?i64 {
+        const d = self.deadlines.peek() orelse return null;
+        return d.at;
+    }
+
+    pub fn tick(self: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32) TickResult {
+        self.loop.adoptThread();
+        defer self.loop.releaseThread();
+        var now = nowMs();
+        self.date.refresh(now);
+        self.takeIncoming(now);
+        self.applyDirty(now);
+        self.expireDeadlines(now);
+        var wait_ns: u64 = @as(u64, wait_us) * std.time.ns_per_us;
+        if (!self.ready.isEmpty() or !self.dirty.isEmpty()) wait_ns = 0;
+        if (self.nextDeadline()) |at| {
+            const left: u64 = @intCast(@max(0, at - now));
+            wait_ns = @min(wait_ns, left * std.time.ns_per_ms);
+        }
+        self.loop.poll(.{ .value = @intCast(wait_ns) }) catch {};
+        now = nowMs();
+        self.expireDeadlines(now);
+        if (now >= self.next_trim_ms) {
+            self.trimSpareBuffers(kept_spare_buffers);
+            self.next_trim_ms = now + trim_spare_ms;
+        }
+        var n: u32 = 0;
+        while (n < max) : (n += 1) {
+            const c = self.ready.pop() orelse break;
+            c.in_ready = false;
+            // Dart copies the head as it takes the view.
+            c.pinned = false;
+            if (c.recv_wanted) self.markDirty(c);
+            out[n] = &c.view;
+        }
+        const pending = !self.ready.isEmpty() or !self.dirty.isEmpty() or self.loop.hasPendingWork();
+        return .{ .count = @intCast(n), .pending = pending };
+    }
+
+    /// When the waiter must wake the isolate at the latest: the next
+    /// deadline, loop timer or trim of the spare buffers, on nowMs's clock,
+    /// or max for never.
+    pub fn wakeDeadline(self: *Reactor) i64 {
+        const now = nowMs();
+        var until: i64 = std.math.maxInt(i64);
+        if (self.nextDeadline()) |at| until = at;
+        if (self.loop.nextTimerDeadline()) |d| {
+            until = @min(until, now + @as(i64, @intCast(d.toMilliseconds())) + 1);
+        }
+        if (self.spare.count > kept_spare_buffers) until = @min(until, self.next_trim_ms);
+        return until;
+    }
+
+    /// Takes the reactor out of service ahead of destroy. Its idle
+    /// connections close, and its other connections close after their
+    /// current response, with a 503 for a request that arrives after this.
+    pub fn stopServing(self: *Reactor) void {
+        self.loop.adoptThread();
+        defer self.loop.releaseThread();
+        self.stop = true;
+        self.shared.accepting.store(false, .release);
+        for (self.conns.items) |maybe| {
+            const c = maybe orelse continue;
+            if (c.isIdle()) c.close();
+        }
+    }
+
+    /// Takes every connection down and waits, a bounded time, for the
+    /// loop to give back the operations they had in flight.
+    fn shutDown(self: *Reactor) void {
+        self.loop.adoptThread();
+        defer self.loop.releaseThread();
+        self.loop.adoptWakeThread();
+        // Sockets that arrived after the last tick never got a connection.
+        while (self.shared.incoming.pop()) |node| {
+            const inc: *Incoming = @fieldParentPtr("node", node);
+            self.refuse(inc.stream);
+            self.gpa.destroy(inc);
+        }
+        // What Dart answered since the last tick goes out first.
+        const now = nowMs();
+        self.applyDirty(now);
+        self.loop.poll(.zero) catch {};
+        for (self.conns.items) |maybe| {
+            const c = maybe orelse continue;
+            c.close();
+        }
+        var rounds: u32 = 0;
+        while (self.live != 0 and rounds < 1000) : (rounds += 1) {
+            self.loop.poll(.fromMilliseconds(1)) catch {};
+        }
+        // A connection still here had an operation the loop never gave
+        // back. Its memory goes with the reactor.
+        for (self.conns.items) |maybe| {
+            const c = maybe orelse continue;
+            c.release();
+        }
+    }
+
+    pub fn destroy(self: *Reactor) void {
+        self.destroying = true;
+        self.stop = true;
+        self.shared.waiter.stop();
+        self.shutDown();
+        self.freeSpareBuffers();
+        self.loop.adoptThread();
+        self.loop.deinit();
+        self.events.deinit(self.gpa);
+        self.conns.deinit(self.gpa);
+        self.free_slots.deinit(self.gpa);
+        self.deadlines.deinit(self.gpa);
+        self.gpa.destroy(self);
+    }
+
+    fn freeSpareBuffers(self: *Reactor) void {
+        self.spare.shrink(0, self, destroyBuffers);
+    }
+};
+
+/// Creates the reactor for the calling isolate and attaches it to `srv`.
+pub fn create(srv: *Server, port: dart.Dart_Port_DL) !*Reactor {
+    const gpa = srv.gpa;
+    const r = try gpa.create(Reactor);
+    errdefer gpa.destroy(r);
+    r.* = .{ .gpa = gpa, .buffers_gpa = srv.buffers_gpa, .server = srv };
+    try r.loop.init(.{});
+    errdefer r.loop.deinit();
+    r.shared.incoming.init();
+    try r.shared.waiter.start(&r.loop, port);
+    errdefer r.shared.waiter.stop();
+    r.loop.releaseThread();
+
+    try srv.attach(&r.shared);
+    return r;
+}

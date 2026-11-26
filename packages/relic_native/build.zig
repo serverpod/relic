@@ -7,6 +7,11 @@
 // uses the C allocator for what Dart frees.
 const std = @import("std");
 
+/// The connection core the library is built from: coroutines on zio's
+/// std.Io runtime in src/fiber.zig, or state machines on a zio.ev loop in
+/// src/state_machine.zig. Both export the same C ABI.
+const Core = enum { fiber, state_machine };
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{
@@ -15,6 +20,11 @@ pub fn build(b: *std.Build) void {
     const strip = b.option(bool, "strip", "Strip debug info (used for published binaries)") orelse false;
     const sanitize_thread = b.option(bool, "sanitize-thread", "Build the unit tests under ThreadSanitizer") orelse false;
     const backend = b.option([]const u8, "backend", "zio's event loop backend: poll, linux, epoll, kqueue, io_uring or iocp (default: the platform's)");
+    const core = b.option(Core, "core", "The connection core: fiber or state_machine (default fiber)") orelse .fiber;
+    const root_source = b.path(switch (core) {
+        .fiber => "src/fiber.zig",
+        .state_machine => "src/state_machine.zig",
+    });
 
     // zio makes an io_uring ring SINGLE_ISSUER unless told not to, and
     // only the thread that made such a ring may enter it. The Dart VM
@@ -30,7 +40,11 @@ pub fn build(b: *std.Build) void {
         // zio allows only with more than one executor per group.
         .scheduling = if (target.result.os.tag == .windows) "pinned" else "single_executor",
     });
-    const ztls = b.dependency("ztls", .{ .target = target, .optimize = optimize });
+    // Only the fiber core speaks TLS through ztls, which builds AWS-LC.
+    const ztls = if (core == .fiber)
+        (b.lazyDependency("ztls", .{ .target = target, .optimize = optimize }) orelse return)
+    else
+        null;
 
     // The Dart DL API header, translated once and imported as a module by
     // the library and the tests. @cImport is gone from the language as of
@@ -59,14 +73,14 @@ pub fn build(b: *std.Build) void {
     const zlib_flags = [_][]const u8{ "-DHAVE_UNISTD_H", "-DHAVE_STDARG_H", "-DZ_HAVE_STDARG_H" };
 
     const module = b.createModule(.{
-        .root_source_file = b.path("src/fiber.zig"),
+        .root_source_file = root_source,
         .target = target,
         .optimize = optimize,
         .strip = strip,
         .link_libc = true,
     });
     module.addImport("zio", zio.module("zio"));
-    module.addImport("ztls", ztls.module("ztls"));
+    if (ztls) |dep| module.addImport("ztls", dep.module("ztls"));
     module.addImport("dart_dl", dart_dl_module);
     module.addIncludePath(b.path("src/dart-dl"));
     module.addCSourceFile(.{ .file = b.path("src/dart-dl/dart_api_dl.c"), .flags = &.{} });
@@ -90,14 +104,14 @@ pub fn build(b: *std.Build) void {
     // library Dart loads. A sanitizer runtime must be in the process from
     // the start, which a dlopen into the Dart VM is not.
     const test_module = b.createModule(.{
-        .root_source_file = b.path("src/fiber.zig"),
+        .root_source_file = root_source,
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = sanitize_thread,
     });
     test_module.addImport("zio", zio.module("zio"));
-    test_module.addImport("ztls", ztls.module("ztls"));
+    if (ztls) |dep| test_module.addImport("ztls", dep.module("ztls"));
     test_module.addImport("dart_dl", dart_dl_module);
     test_module.addIncludePath(b.path("src/dart-dl"));
     test_module.addCSourceFile(.{ .file = b.path("src/dart-dl/dart_api_dl.c"), .flags = &.{} });

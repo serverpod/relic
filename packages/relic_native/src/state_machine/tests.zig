@@ -1,0 +1,752 @@
+//! The state machine core driven through its C ABI over loopback TCP, with
+//! no Dart VM: a test ticks the reactor itself and stands in for Dart.
+
+const std = @import("std");
+const zio = @import("zio");
+const abi = @import("../abi.zig");
+const m = @import("../state_machine.zig");
+
+const ExchangeView = abi.ExchangeView;
+const Conn = @import("conn.zig").Conn;
+const Reactor = @import("reactor.zig").Reactor;
+const nowMs = @import("reactor.zig").nowMs;
+const Server = @import("server.zig").Server;
+const test_options = @import("../test_support.zig").test_options;
+const TestClient = @import("../test_support.zig").TestClient;
+const sleepMs = @import("../test_support.zig").sleepMs;
+
+fn testBind(options: abi.Options) !*Server {
+    var failure: abi.BindFailure = undefined;
+    return m.api.relic_server_bind(null, "127.0.0.1", 0, &options, null, &failure) orelse error.BindFailed;
+}
+
+/// Wall-clock milliseconds past which a wait in a test gives up. A tick
+/// with nothing in flight on the loop returns at once, so a count of
+/// ticks is no time limit.
+fn deadlineIn(ms: i64) i64 {
+    return nowMs() + ms;
+}
+
+/// Ticks until the reactor hands out an exchange, for up to two seconds.
+fn tickForExchange(r: *Reactor) !*ExchangeView {
+    var out: [4]*ExchangeView = undefined;
+    const until = deadlineIn(2000);
+    while (nowMs() < until) {
+        if (m.api.relic_reactor_tick(r, 10_000, &out, out.len).count == 1) return out[0];
+        sleepMs(1);
+    }
+    return error.NoExchange;
+}
+
+/// Ticks until the client has read `expected`, for up to two seconds.
+fn tickForResponse(r: *Reactor, client: TestClient, expected: []const u8) !void {
+    var out: [4]*ExchangeView = undefined;
+    var got: [256]u8 = undefined;
+    var total: usize = 0;
+    const until = deadlineIn(2000);
+    while (total < expected.len and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        total += try client.readSome(got[total..]);
+        sleepMs(1);
+    }
+    try std.testing.expectEqualStrings(expected, got[0..total]);
+}
+
+/// Ticks until the reactor has no connection left, for up to three
+/// seconds.
+fn tickUntilNoConnections(r: *Reactor) !void {
+    var out: [4]*ExchangeView = undefined;
+    const until = deadlineIn(3000);
+    while (r.shared.connections.load(.monotonic) != 0 and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(0, r.shared.connections.load(.monotonic));
+    try std.testing.expectEqual(0, r.shared.idle.load(.monotonic));
+    try std.testing.expectEqual(0, r.shared.active.load(.monotonic));
+}
+
+const no_content = "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n";
+
+fn respondInline(v: *ExchangeView, bytes: []const u8) void {
+    @memcpy(v.scratch.?[0..bytes.len], bytes);
+    m.api.relic_respond_inline(v, @intCast(bytes.len), false);
+}
+
+test "state_machine: a request reaches Dart and its inline response goes out" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    try std.testing.expectEqualStrings("/x", v.head[v.target_off .. v.target_off + v.target_len]);
+    try std.testing.expectEqual(1, r.shared.active.load(.monotonic));
+    respondInline(v, no_content);
+    try tickForResponse(r, client, no_content);
+
+    client.close();
+    try tickUntilNoConnections(r);
+}
+
+/// Ticks until `done(arg)` holds, for up to `ms` milliseconds. Hands out
+/// no exchange the test waits for.
+fn tickUntil(r: *Reactor, ms: i64, arg: anytype, comptime done: fn (@TypeOf(arg)) bool) !void {
+    var out: [4]*ExchangeView = undefined;
+    const until = deadlineIn(ms);
+    while (!done(arg) and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        sleepMs(1);
+    }
+    if (!done(arg)) return error.Timeout;
+}
+
+fn targetOf(v: *ExchangeView) []const u8 {
+    return v.head[v.target_off .. v.target_off + v.target_len];
+}
+
+/// Whether the loop's host handle is readable within `ms` milliseconds.
+fn hostHandleReadable(fd: TestClient.net.fd_t, ms: i32) !bool {
+    var fds = [_]TestClient.net.pollfd{.{ .fd = fd, .events = TestClient.net.POLL.IN, .revents = 0 }};
+    return try TestClient.net.poll(&fds, ms) == 1;
+}
+
+test "state_machine: a peer that hangs up while Dart holds the only exchange leaves the host handle quiet after a tick" {
+    // epoll and kqueue queue the readiness of a socket no operation waits
+    // on, which is what the waiter wakes for.
+    switch (zio.ev.backend) {
+        .epoll, .kqueue => {},
+        else => return error.SkipZigTest,
+    }
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+    const fd = r.shared.waiter.host_handle orelse return error.SkipZigTest;
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET /a HTTP/1.1\r\nHost: t\r\n\r\n");
+    respondInline(try tickForExchange(r), no_content);
+    try tickForResponse(r, client, no_content);
+    // The receive for the next request waits for readiness, and the
+    // backend takes the socket in on the tick's poll.
+    var out: [4]*ExchangeView = undefined;
+    _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+    try client.writeAll("GET /b HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    // The wait the waiter announces once Dart has nothing to do.
+    try std.testing.expect(r.loop.prepareHostWait());
+    try TestClient.net.shutdown(client.fd, .send);
+    try std.testing.expect(try hostHandleReadable(fd, 2000));
+    _ = m.api.relic_reactor_tick(r, 0, &out, out.len);
+
+    try std.testing.expect(r.loop.prepareHostWait());
+    try std.testing.expect(!try hostHandleReadable(fd, 0));
+    respondInline(v, no_content);
+    try tickForResponse(r, client, no_content);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a tick while the waiter is armed does not lose the next wake" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+    var out: [4]*ExchangeView = undefined;
+    // A new io_uring loop arms its waker in its first poll. Until then the
+    // waiter hands the turn back to Dart instead of waiting.
+    _ = m.api.relic_reactor_tick(r, 0, &out, out.len);
+
+    // The wait is announced, and the waiter parks with no deadline.
+    m.api.relic_reactor_wait(r);
+    sleepMs(50);
+    try std.testing.expect(r.shared.waiter.armed.load(.acquire));
+    // A tick's poll clears the announcement. The wait that ends the
+    // drain turn finds the waiter armed and must restore it.
+    _ = m.api.relic_reactor_tick(r, 0, &out, out.len);
+    m.api.relic_reactor_wait(r);
+    // A completion finished on another loop reaches this one as a wake.
+    r.loop.wake();
+    const until = deadlineIn(1000);
+    while (r.shared.waiter.armed.load(.acquire) and nowMs() < until) sleepMs(10);
+    try std.testing.expect(!r.shared.waiter.armed.load(.acquire));
+}
+
+test "state_machine: a full response goes out and frees what Dart handed over" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    const head = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n";
+    const head_buf = m.api.relic_alloc(head.len).?;
+    @memcpy(head_buf[0..head.len], head);
+    const body_buf = m.api.relic_alloc(5).?;
+    @memcpy(body_buf[0..5], "hello");
+    m.api.relic_respond(v, head_buf, head.len, head.len, body_buf, 5, false);
+    try tickForResponse(r, client, head ++ "hello");
+
+    client.close();
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: pipelined requests are answered in order on one connection" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("GET /a HTTP/1.1\r\nHost: t\r\n\r\nGET /b HTTP/1.1\r\nHost: t\r\n\r\n");
+    const a = try tickForExchange(r);
+    try std.testing.expectEqualStrings("/a", a.head[a.target_off .. a.target_off + a.target_len]);
+    respondInline(a, no_content);
+    const b = try tickForExchange(r);
+    try std.testing.expectEqualStrings("/b", b.head[b.target_off .. b.target_off + b.target_len]);
+    respondInline(b, no_content);
+    try tickForResponse(r, client, no_content ++ no_content);
+
+    client.close();
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: an inline body arrives with its request" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 11\r\n\r\nhello");
+    sleepMs(20);
+    try client.writeAll(" world");
+    const v = try tickForExchange(r);
+    try std.testing.expectEqualStrings("hello world", v.body.?[0..@intCast(v.body_len)]);
+    respondInline(v, no_content);
+    try tickForResponse(r, client, no_content);
+
+    client.close();
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a malformed head gets a 400 and the connection closes" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET / HTTP/1.1\nHost: t\r\n\r\n");
+    try tickForResponse(r, client, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: an abort drops the connection without a response" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    m.api.relic_abort(v);
+    try tickUntilNoConnections(r);
+}
+
+fn isWatched(c: *Conn) bool {
+    return c.watched and c.recv_busy;
+}
+
+test "state_machine: Dart's answer to a connection whose socket closed after the reset reached a watch goes nowhere" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", v);
+    m.api.relic_watch(v);
+    try tickUntil(r, 2000, c, isWatched);
+    client.reset();
+    // A tick that waits nothing ends with the close the reset brought
+    // still queued in the loop: the socket is closed, and the connection
+    // is not told until the next tick.
+    var out: [4]*ExchangeView = undefined;
+    const until = deadlineIn(2000);
+    while (c.stage != .closed and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 0, &out, out.len);
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(Conn.Stage.closed, c.stage);
+    try std.testing.expect(!c.socket_gone);
+
+    respondInline(v, no_content);
+    // What the next tick applies first, ahead of the close.
+    r.loop.adoptThread();
+    c.applyDart(nowMs());
+    r.loop.releaseThread();
+    try std.testing.expect(!c.send_busy);
+    try std.testing.expectEqual(null, c.out_head);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: the start of a pipelined head that came with a watched request is read on by the watch's receive" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET /a HTTP/1.1\r\nHost: t\r\n\r\nG");
+    const a = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", a);
+    try std.testing.expectEqual(c.next_pos + 1, c.rend);
+    m.api.relic_watch(a);
+    try tickUntil(r, 2000, c, isWatched);
+    // The head that starts with the G is not all in once /a is answered,
+    // and the watch's receive is still in flight.
+    respondInline(a, no_content);
+    try tickForResponse(r, client, no_content);
+    try client.writeAll("ET /b HTTP/1.1\r\nHost: t\r\n\r\n");
+    const b = try tickForExchange(r);
+    try std.testing.expectEqualStrings("/b", targetOf(b));
+    respondInline(b, no_content);
+    try tickForResponse(r, client, no_content);
+}
+
+test "state_machine: the inline body of a request pipelined behind a watched one arrives through the watch's receive" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET /a HTTP/1.1\r\nHost: t\r\n\r\nPOST /b HTTP/1.1\r\nHost: t\r\nContent-Length: 11\r\n\r\nhello");
+    const a = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", a);
+    m.api.relic_watch(a);
+    try tickUntil(r, 2000, c, isWatched);
+    // The rest of /b's body is not in once /a is answered, and the
+    // watch's receive is still in flight.
+    respondInline(a, no_content);
+    try tickForResponse(r, client, no_content);
+    try client.writeAll(" world");
+    const b = try tickForExchange(r);
+    try std.testing.expectEqualStrings("hello world", b.body.?[0..@intCast(b.body_len)]);
+    respondInline(b, no_content);
+    try tickForResponse(r, client, no_content);
+}
+
+test "state_machine: a request that comes in one write with the end of an inline body read by a watch's receive is answered" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET /a HTTP/1.1\r\nHost: t\r\n\r\nPOST /b HTTP/1.1\r\nHost: t\r\nContent-Length: 11\r\n\r\nhello");
+    const a = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", a);
+    m.api.relic_watch(a);
+    try tickUntil(r, 2000, c, isWatched);
+    respondInline(a, no_content);
+    try tickForResponse(r, client, no_content);
+    try client.writeAll(" worldGET /c HTTP/1.1\r\nHost: t\r\n\r\n");
+    const b = try tickForExchange(r);
+    try std.testing.expectEqualStrings("hello world", b.body.?[0..@intCast(b.body_len)]);
+    respondInline(b, no_content);
+    const after = try tickForExchange(r);
+    try std.testing.expectEqualStrings("/c", targetOf(after));
+    respondInline(after, no_content);
+    try tickForResponse(r, client, no_content ++ no_content);
+}
+
+test "state_machine: the body timeout ends a streamed body that never comes, pipelined behind a watched request" {
+    var options = test_options;
+    options.max_inline_body = 16;
+    options.body_timeout_ms = 50;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET /a HTTP/1.1\r\nHost: t\r\n\r\nPOST /b HTTP/1.1\r\nHost: t\r\nContent-Length: 64\r\n\r\n");
+    const a = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", a);
+    m.api.relic_watch(a);
+    try tickUntil(r, 2000, c, isWatched);
+    respondInline(a, no_content);
+    const b = try tickForExchange(r);
+    try std.testing.expectEqual(1, b.body_streamed);
+    var into: [64]u8 = undefined;
+    const body = try readStreamedBody(r, b, &into);
+    try std.testing.expectEqual(2, body.status);
+    try std.testing.expectEqual(0, body.len);
+    m.api.relic_abort(b);
+    try tickUntilNoConnections(r);
+}
+
+fn isReceivingInlineBody(r: *Reactor) bool {
+    const c = (r.conns.items.len == 1 and r.conns.items[0] != null) and r.conns.items[0].?.stage == .body;
+    return c and r.conns.items[0].?.recv_busy;
+}
+
+test "state_machine: a connection that closes while an inline body is received keeps the body's store until the receive is back" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    // A body over body_store_keep, of which only the first bytes come.
+    try client.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 200000\r\n\r\nhello");
+    try tickUntil(r, 2000, r, isReceivingInlineBody);
+    const c = r.conns.items[0].?;
+    try std.testing.expect(c.body_store.capacity > @import("../http.zig").body_store_keep);
+
+    // On io_uring and IOCP the kernel may write into the store until the
+    // cancelled receive is back.
+    r.loop.adoptThread();
+    c.close();
+    r.loop.releaseThread();
+    try std.testing.expect(c.recv_busy);
+    try std.testing.expect(c.body_store.capacity > 0);
+    try tickUntilNoConnections(r);
+}
+
+const ChunkCount = struct { v: *ExchangeView, n: u32 };
+
+fn isChunkWritten(count: ChunkCount) bool {
+    return count.v.chunks_written >= count.n;
+}
+
+/// Writes chunks to the streamed response of `v`, one at a time, until
+/// the send of one stays in flight, for a client that reads nothing.
+/// Windows takes a send whole, of any size, while its socket holds
+/// fewer than two unsent ones.
+fn writeUntilStalled(r: *Reactor, v: *ExchangeView) !void {
+    const len = 4 << 20;
+    for (1..9) |n| {
+        const chunk = m.api.relic_alloc(len).?;
+        @memset(chunk[0..len], 'b');
+        try std.testing.expect(m.api.relic_write_chunk(v, chunk, len));
+        tickUntil(r, 200, ChunkCount{ .v = v, .n = @intCast(n) }, isChunkWritten) catch return;
+    }
+    return error.Timeout;
+}
+
+test "state_machine: a response whose send stalls past the write timeout keeps what it sends until the send is back" {
+    var options = test_options;
+    // Never, so the test fires the deadline itself.
+    options.write_timeout_ms = 60_000;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", v);
+    respondStream(v);
+    try writeUntilStalled(r, v);
+    try std.testing.expect(c.send_busy);
+
+    // On io_uring and IOCP the kernel may read what goes out until the
+    // cancelled send is back.
+    r.loop.adoptThread();
+    c.expire(c.tx_at);
+    r.loop.releaseThread();
+    try std.testing.expect(c.send_busy);
+    try std.testing.expect(c.out_head != null);
+    try std.testing.expectEqual(1, v.write_failed);
+    m.api.relic_finish_stream(v, false);
+    try tickUntilNoConnections(r);
+}
+
+fn isPeerGone(v: *ExchangeView) bool {
+    return v.peer_gone != 0;
+}
+
+fn isWriteFailed(v: *ExchangeView) bool {
+    return v.write_failed != 0;
+}
+
+test "state_machine: a watched request whose client resets the connection hears of it through peer_gone" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", v);
+    m.api.relic_watch(v);
+    try tickUntil(r, 2000, c, isWatched);
+    client.reset();
+    try tickUntil(r, 2000, v, isPeerGone);
+    respondInline(v, no_content);
+    try tickUntilNoConnections(r);
+}
+
+const stream_head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+
+/// Hands Dart's answer to `v`, `stream_head`, ahead of a body that
+/// streams in chunks.
+fn respondStream(v: *ExchangeView) void {
+    const head_buf = m.api.relic_alloc(stream_head.len).?;
+    @memcpy(head_buf[0..stream_head.len], stream_head);
+    m.api.relic_respond_stream(v, head_buf, stream_head.len, stream_head.len, false, true);
+}
+
+test "state_machine: a streamed response to a watched request fails when the client resets the connection" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", v);
+    m.api.relic_watch(v);
+    try tickUntil(r, 2000, c, isWatched);
+    respondStream(v);
+    try tickForResponse(r, client, stream_head);
+    client.reset();
+    try tickUntil(r, 2000, v, isWriteFailed);
+    try std.testing.expect(v.peer_gone != 0);
+    m.api.relic_finish_stream(v, false);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a streamed response Dart starts after the client reset the connection fails at once" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", v);
+    m.api.relic_watch(v);
+    try tickUntil(r, 2000, c, isWatched);
+    client.reset();
+    try tickUntil(r, 2000, v, isPeerGone);
+    respondStream(v);
+    try tickUntil(r, 2000, v, isWriteFailed);
+    m.api.relic_finish_stream(v, false);
+    try tickUntilNoConnections(r);
+}
+
+/// Ticks and takes the events, for up to two seconds, until one for `v`
+/// comes.
+fn tickForEvent(r: *Reactor, v: *ExchangeView) !void {
+    var out: [4]*ExchangeView = undefined;
+    var events: [16]usize = undefined;
+    const until = deadlineIn(2000);
+    while (nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        const n = m.api.relic_reactor_events(r, &events, events.len);
+        for (events[0..n]) |event| {
+            if (event == @intFromPtr(v)) return;
+        }
+        sleepMs(1);
+    }
+    return error.NoEvent;
+}
+
+test "state_machine: a watch Dart asks for after the connection closed hears of it at once" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", v);
+    r.loop.adoptThread();
+    c.close();
+    r.loop.releaseThread();
+    try tickForEvent(r, v);
+    try std.testing.expect(v.peer_gone != 0);
+    m.api.relic_watch(v);
+    try tickForEvent(r, v);
+    respondInline(v, no_content);
+    try tickUntilNoConnections(r);
+}
+
+fn isCreditSpent(c: *Conn) bool {
+    return c.in_pending >= @import("../http.zig").in_credit and !c.recv_busy;
+}
+
+/// Writes chunks to the streamed response of `v`, one at a time, until a
+/// send fails. On macOS the first send after the client's reset went
+/// through in 2 of 60 runs, and the next one failed.
+fn writeUntilFailed(r: *Reactor, v: *ExchangeView) !void {
+    for (0..5) |_| {
+        const chunk = m.api.relic_alloc(5).?;
+        @memcpy(chunk[0..5], "hello");
+        try std.testing.expect(m.api.relic_write_chunk(v, chunk, 5));
+        tickUntil(r, 500, v, isWriteFailed) catch continue;
+        return;
+    }
+    return error.Timeout;
+}
+
+test "state_machine: a streamed body Dart has not read ends short when the response it streams fails" {
+    // zio logs the send that fails at once on IOCP as an error, and an
+    // error in the log fails a test.
+    if (zio.ev.backend == .iocp) return error.SkipZigTest;
+    var options = test_options;
+    options.max_inline_body = 16;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 1048576\r\n\r\n");
+    // More than Dart's credit, so the read of the body stops.
+    const sent = 300 * 1024;
+    try writeLarge(client, sent);
+    const v = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", v);
+    try tickUntil(r, 2000, c, isCreditSpent);
+    respondStream(v);
+    try tickForResponse(r, client, stream_head);
+    client.reset();
+    try writeUntilFailed(r, v);
+    const into = try std.testing.allocator.alloc(u8, sent);
+    defer std.testing.allocator.free(into);
+    const body = try readStreamedBody(r, v, into);
+    try std.testing.expectEqual(2, body.status);
+    m.api.relic_finish_stream(v, false);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: the idle timeout closes a connection that sends nothing" {
+    var options = test_options;
+    options.idle_timeout_ms = 50;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: the header timeout answers a slow head with a 408" {
+    var options = test_options;
+    options.header_timeout_ms = 50;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET / HTTP/1.1\r\n");
+    try tickForResponse(r, client, "HTTP/1.1 408 Request Timeout\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+}
+
+test "state_machine: a stopped reactor closes its idle connections" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    var out: [4]*ExchangeView = undefined;
+    const until = deadlineIn(2000);
+    while (r.shared.idle.load(.monotonic) == 0 and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        sleepMs(1);
+    }
+    m.api.relic_reactor_stop(r);
+    try tickUntilNoConnections(r);
+}
+
+/// Ticks and takes the streamed body's chunks until its last one, for up
+/// to three seconds. Returns the bytes and the last chunk's status.
+fn readStreamedBody(r: *Reactor, v: *ExchangeView, into: []u8) !struct { len: usize, status: u8 } {
+    var out: [4]*ExchangeView = undefined;
+    var got: usize = 0;
+    const until = deadlineIn(3000);
+    while (nowMs() < until) {
+        var data: ?[*]u8 = null;
+        var len: usize = 0;
+        var status: u8 = 0;
+        while (m.api.relic_read_chunk(v, &data, &len, &status) == 1) {
+            if (data) |p| {
+                @memcpy(into[got..][0..len], p[0..len]);
+                got += len;
+                m.api.relic_free(p, len);
+            }
+            if (status != 0) return .{ .len = got, .status = status };
+        }
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        sleepMs(1);
+    }
+    return error.NoEnd;
+}
+
+fn writeLarge(client: TestClient, total: usize) !void {
+    var block: [4096]u8 = undefined;
+    for (&block, 0..) |*b, i| b.* = @truncate(i);
+    var left = total;
+    while (left > 0) {
+        const n = @min(left, block.len);
+        try client.writeAll(block[0..n]);
+        left -= n;
+    }
+}
+
+test "state_machine: a streamed body of known length reaches Dart in chunks, whole" {
+    var options = test_options;
+    options.max_inline_body = 16;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    const total = 300 * 1024;
+    try client.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 307200\r\n\r\n");
+    const writer = try std.Thread.spawn(.{}, writeLarge, .{ client, total });
+    defer writer.join();
+    const v = try tickForExchange(r);
+    try std.testing.expectEqual(1, v.body_streamed);
+    const into = try std.testing.allocator.alloc(u8, total);
+    defer std.testing.allocator.free(into);
+    const body = try readStreamedBody(r, v, into);
+    try std.testing.expectEqual(1, body.status);
+    try std.testing.expectEqual(total, body.len);
+    for (into, 0..) |b, i| try std.testing.expectEqual(@as(u8, @truncate(i % 4096)), b);
+    respondInline(v, no_content);
+    try tickForResponse(r, client, no_content);
+}
+
+test "state_machine: a chunked body reaches Dart whole and the next request follows" {
+    var options = test_options;
+    options.max_inline_body = 16;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n7\r\n, world\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    var into: [64]u8 = undefined;
+    const body = try readStreamedBody(r, v, &into);
+    try std.testing.expectEqual(1, body.status);
+    try std.testing.expectEqualStrings("hello, world", into[0..body.len]);
+    respondInline(v, no_content);
+    const next = try tickForExchange(r);
+    try std.testing.expectEqualStrings("/next", next.head[next.target_off .. next.target_off + next.target_len]);
+    respondInline(next, no_content);
+    try tickForResponse(r, client, no_content ++ no_content);
+}
