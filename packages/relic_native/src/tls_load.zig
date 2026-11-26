@@ -1,7 +1,7 @@
-//! What a core reads from a server's TLS material on std alone, so it holds
-//! whatever TLS library the core speaks through: the chain and key as a
-//! library takes them, the checks the certificates pass, and the digest
-//! that tells two binds apart.
+//! What either core reads from a server's TLS material on std alone, so
+//! it holds whatever TLS library the core speaks through: the chain and
+//! key as a library takes them, the checks the certificates pass, and the
+//! digest that tells two binds apart.
 
 const std = @import("std");
 const abi = @import("abi.zig");

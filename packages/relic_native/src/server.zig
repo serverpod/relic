@@ -1,8 +1,9 @@
-//! The server of a connection core: the listener of a server group and its
-//! acceptor thread, which hands every accepted socket to the least-loaded
-//! reactor of the group, and the registry that lets the isolates of one
-//! group share a server. A core gives it the TLS its connections speak, the
-//! options of the acceptor's runtime and the accept itself.
+//! The server both cores share: the listener of a server group and its
+//! acceptor thread, which hands every accepted socket to the
+//! least-loaded reactor of the group, and the registry that lets the
+//! isolates of one group share a server. A core gives it the TLS its
+//! connections speak, the options of the acceptor's runtime and the
+//! accept itself.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,6 +1,8 @@
-//! What the Zig tests of a core share: the options of a test server,
-//! the PEMs it binds with, the client that talks to it, and a sleep.
+//! What the Zig tests of both cores share: the options of a test
+//! server, the PEMs it binds with, the client that talks to it, and a
+//! sleep.
 
+const std = @import("std");
 const builtin = @import("builtin");
 const zio = @import("zio");
 const abi = @import("abi.zig");
@@ -55,6 +57,9 @@ pub fn testPemPassword(chain: []const u8, key: []const u8, password: ?[]const u8
     return pem;
 }
 
+/// SO_LINGER, which zio names on POSIX only. Winsock's is 0x0080.
+const so_linger: u32 = if (builtin.os.tag == .windows) 0x0080 else zio.os.net.SO.LINGER;
+
 /// A blocking loopback client on zio's plain sockets, outside any loop.
 pub const TestClient = struct {
     pub const net = zio.os.net;
@@ -77,6 +82,15 @@ pub const TestClient = struct {
     /// descriptor to `close`.
     pub fn hangUp(self: TestClient) void {
         net.shutdown(self.fd, .both) catch {};
+    }
+
+    /// Closes the connection with a reset: SO_LINGER on with a zero
+    /// timeout, then the close. Its struct is two ints, or two u_shorts
+    /// on Windows.
+    pub fn reset(self: TestClient) void {
+        const linger = if (builtin.os.tag == .windows) [2]u16{ 1, 0 } else [2]c_int{ 1, 0 };
+        net.setsockopt(self.fd, net.SOL.SOCKET, so_linger, std.mem.asBytes(&linger)) catch {};
+        net.close(self.fd);
     }
 
     pub fn writeAll(self: TestClient, bytes: []const u8) !void {

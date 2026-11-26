@@ -1431,6 +1431,7 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
     if (_stage == _Stage.pending) {
       _expectEvents();
       native.watch(_view!);
+      _adapter._scheduleDrain();
     }
     return created.future;
   }
