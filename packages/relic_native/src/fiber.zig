@@ -57,25 +57,17 @@ const Chunk = @import("fiber/conn.zig").Chunk;
 const Conn = @import("fiber/conn.zig").Conn;
 const Exchange = @import("fiber/conn.zig").Exchange;
 const Executor = @import("fiber/reactor.zig").Executor;
-const Incoming = @import("fiber/reactor.zig").Incoming;
 const Reactor = @import("fiber/reactor.zig").Reactor;
 const Server = @import("fiber/server.zig").Server;
 const Signals = @import("fiber/conn.zig").Signals;
 const bindThread = @import("fiber/reactor.zig").bindThread;
-const createServer = @import("fiber/server.zig").createServer;
-const dart_bytes = @import("fiber/server.zig").dart_bytes;
-const default_buffers_gpa = @import("fiber/server.zig").default_buffers_gpa;
-const default_gpa = @import("fiber/server.zig").default_gpa;
-const destroyServer = @import("fiber/server.zig").destroyServer;
+const dart_bytes = @import("server.zig").dart_bytes;
+const Incoming = @import("server.zig").Incoming;
+const runtimeOptions = @import("fiber/server.zig").runtimeOptions;
 const endTakenOver = @import("fiber/conn.zig").endTakenOver;
 const ioOf = @import("fiber/conn.zig").ioOf;
 const nowMs = @import("reactor.zig").nowMs;
-const registry = &@import("fiber/server.zig").registry;
-const registry_lock = &@import("fiber/server.zig").registry_lock;
-const stopAcceptor = @import("fiber/server.zig").stopAcceptor;
-const threadIo = @import("reactor.zig").threadIo;
 const tickWithSignalStack = @import("fiber/reactor.zig").tickWithSignalStack;
-const tlsDigest = @import("tls_load.zig").tlsDigest;
 const unbindThread = @import("fiber/reactor.zig").unbindThread;
 const wantWriter = @import("fiber/conn.zig").wantWriter;
 
@@ -93,11 +85,7 @@ export fn relic_init_dart_api(data: ?*anyopaque) isize {
     return dart.Dart_InitializeApiDL(data);
 }
 
-/// Creates the server for `group`, or returns the one that exists, when
-/// `pem` matches what it was bound with. With a null group the server is not
-/// registered and belongs to the caller alone. Blocks until the listener
-/// is bound. Null with the reason in `failure` when binding failed. A
-/// null `pem` serves plain HTTP.
+/// See Server.bind.
 pub export fn relic_server_bind(
     group: ?[*:0]const u8,
     ip: [*:0]const u8,
@@ -106,46 +94,15 @@ pub export fn relic_server_bind(
     pem: ?*const TlsPem,
     failure: *BindFailure,
 ) ?*Server {
-    failure.* = .none;
-    const key: ?[]const u8 = if (group) |g| std.mem.span(g) else null;
-    registry_lock.lockUncancelable(threadIo());
-    defer registry_lock.unlock(threadIo());
-    if (key) |k| {
-        if (registry.get(k)) |existing| {
-            if (!std.meta.eql(existing.tls_digest, tlsDigest(pem))) {
-                failure.* = .tls_mismatch;
-                return null;
-            }
-            return existing;
-        }
-    }
-    const srv = createServer(default_gpa, default_buffers_gpa, key, std.mem.span(ip), port, options.*, pem) catch |err| {
-        failure.* = switch (err) {
-            error.CertificateChain => .certificate_chain,
-            error.PrivateKey => .private_key,
-            error.ClientAuthorities => .client_authorities,
-            error.Password => .password,
-            else => .bind,
-        };
-        return null;
-    };
-    if (srv.group) |g| {
-        registry.put(default_gpa, g, srv) catch {
-            destroyServer(srv);
-            failure.* = .bind;
-            return null;
-        };
-    }
-    return srv;
+    return Server.bind(group, ip, port, options, pem, failure);
 }
 
 pub export fn relic_server_port(srv: *Server) u16 {
-    return srv.bound_port.load(.acquire);
+    return srv.listenPort();
 }
 
-/// Whether the server speaks TLS, which a joining isolate learns here.
 export fn relic_server_secure(srv: *Server) bool {
-    return srv.tls_auth != null;
+    return srv.secure();
 }
 
 /// Creates the reactor for the calling isolate, on the calling thread,
@@ -161,27 +118,19 @@ fn createReactor(srv: *Server, port: dart.Dart_Port_DL) !*Reactor {
     const gpa = srv.gpa;
     const r = try gpa.create(Reactor);
     errdefer gpa.destroy(r);
-    const rt = try zio.Runtime.init(gpa, srv.runtimeOptions());
+    const rt = try zio.Runtime.init(gpa, runtimeOptions(srv));
     errdefer rt.deinit();
-    r.* = .{ .gpa = gpa, .buffers_gpa = srv.buffers_gpa, .server = srv, .slot = no_slot, .rt = rt };
-    r.incoming.init();
+    r.* = .{ .gpa = gpa, .buffers_gpa = srv.buffers_gpa, .server = srv, .rt = rt };
+    r.shared.incoming.init();
     r.resumes.init();
-    try r.waiter.start(&rt.main_executor.loop, port);
-    errdefer r.waiter.stop();
+    try r.shared.waiter.start(&rt.main_executor.loop, port);
+    errdefer r.shared.waiter.stop();
 
-    srv.attach_lock.lockUncancelable(threadIo());
-    defer srv.attach_lock.unlock(threadIo());
-    for (srv.reactors, 0..) |*slot, i| {
-        if (slot.* != null) continue;
-        r.slot = @intCast(i);
-        slot.* = r;
-        srv.attached_count += 1;
-        // The isolate may tick from another thread next, and every call
-        // that needs the executor binds it for itself.
-        unbindThread(&rt.main_executor);
-        return r;
-    }
-    return error.ServerFull;
+    try srv.attach(&r.shared);
+    // The isolate may tick from another thread next, and every call that
+    // needs the executor binds it for itself.
+    unbindThread(&rt.main_executor);
+    return r;
 }
 
 /// Takes the reactor out of service ahead of destroy. The acceptor passes
@@ -191,12 +140,12 @@ fn createReactor(srv: *Server, port: dart.Dart_Port_DL) !*Reactor {
 /// How many of the reactor's connections have a response not yet written.
 /// A connection Dart took over counts until it ends.
 export fn relic_reactor_active(r: *Reactor) u32 {
-    return r.active.load(.monotonic);
+    return r.shared.active.load(.monotonic);
 }
 
 pub export fn relic_reactor_stop(r: *Reactor) void {
     r.stop = true;
-    r.accepting.store(false, .release);
+    r.shared.accepting.store(false, .release);
     var next = r.conns.first;
     while (next) |node| : (next = node.next) {
         const conn: *Conn = @fieldParentPtr("node", node);
@@ -209,14 +158,7 @@ pub export fn relic_reactor_stop(r: *Reactor) void {
             conn.endParked();
         }
     }
-    const srv = r.server;
-    srv.attach_lock.lockUncancelable(threadIo());
-    defer srv.attach_lock.unlock(threadIo());
-    for (srv.reactors) |maybe| {
-        const other = maybe orelse continue;
-        if (other.accepting.load(.acquire)) return;
-    }
-    stopAcceptor(srv);
+    r.server.stopIfNoneAccepting();
 }
 
 /// Detaches the reactor, cancels its connections and frees it. Assumes
@@ -225,19 +167,15 @@ pub export fn relic_reactor_stop(r: *Reactor) void {
 /// it. Both pointers are dead afterwards.
 pub export fn relic_reactor_destroy(r: *Reactor) void {
     const srv = r.server;
-    {
-        srv.attach_lock.lockUncancelable(threadIo());
-        defer srv.attach_lock.unlock(threadIo());
-        srv.reactors[r.slot] = null;
-    }
+    srv.detach(&r.shared);
     r.stop = true;
     r.destroying = true;
-    r.waiter.stop();
+    r.shared.waiter.stop();
     // The loop runs on this thread from here. A wake from another loop
     // of the group reaches the thread it was given, which has just ended.
     r.rt.main_executor.loop.adoptWakeThread();
     // Sockets that arrived after the last tick never got a task.
-    while (r.incoming.pop()) |node| {
+    while (r.shared.incoming.pop()) |node| {
         const inc: *Incoming = @fieldParentPtr("node", node);
         inc.stream.close();
         r.gpa.destroy(inc);
@@ -270,22 +208,7 @@ pub export fn relic_reactor_destroy(r: *Reactor) void {
 
     // Counted out only now: the runtime polled the server's loop group
     // until its deinit, so the server has to outlive it.
-    var last = false;
-    {
-        srv.attach_lock.lockUncancelable(threadIo());
-        defer srv.attach_lock.unlock(threadIo());
-        srv.attached_count -= 1;
-        last = srv.attached_count == 0;
-    }
-    if (!last) return;
-    if (srv.group) |g| {
-        registry_lock.lockUncancelable(threadIo());
-        defer registry_lock.unlock(threadIo());
-        _ = registry.remove(g);
-        // An empty registry holds no table.
-        if (registry.count() == 0) registry.clearAndFree(default_gpa);
-    }
-    destroyServer(srv);
+    srv.leave();
 }
 
 /// One pass of the reactor: takes in the sockets the acceptor handed over,
@@ -348,12 +271,12 @@ pub export fn relic_reactor_wait(r: *Reactor) void {
     if (loop.nextTimerDeadline()) |d| {
         until = nowMs() + @as(i64, @intCast(d.toMilliseconds())) + 1;
     }
-    r.waiter.arm(until);
+    r.shared.waiter.arm(until);
 }
 
 /// The reactor's slot in its server, which `Stats.first_attached` refers to.
 export fn relic_reactor_slot(r: *Reactor) u32 {
-    return r.slot;
+    return r.shared.slot;
 }
 
 /// The binding of a call from Dart that wakes a task. Dart calls between
@@ -596,20 +519,5 @@ pub export fn relic_free(p: [*]u8, len: usize) void {
 }
 
 export fn relic_server_stats(srv: *Server, out: *Stats) void {
-    srv.attach_lock.lockUncancelable(threadIo());
-    defer srv.attach_lock.unlock(threadIo());
-    var first: u32 = no_slot;
-    var active: u32 = 0;
-    var idle: u32 = 0;
-    for (srv.reactors, 0..) |maybe, i| {
-        const r = maybe orelse continue;
-        if (first == no_slot) first = @intCast(i);
-        active += r.active.load(.monotonic);
-        idle += r.idle.load(.monotonic);
-    }
-    out.* = .{
-        .active = active,
-        .idle = idle,
-        .first_attached = first,
-    };
+    srv.stats(out);
 }

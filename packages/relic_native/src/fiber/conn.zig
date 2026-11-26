@@ -39,7 +39,7 @@ const Fifo = @import("reactor.zig").Fifo;
 const Node = @import("../mpsc.zig").Node;
 const Reactor = @import("reactor.zig").Reactor;
 const Task = @import("reactor.zig").Task;
-const dart_bytes = @import("server.zig").dart_bytes;
+const dart_bytes = @import("../server.zig").dart_bytes;
 const millis = @import("reactor.zig").millis;
 const nowMs = @import("../reactor.zig").nowMs;
 const stampDate = @import("reactor.zig").stampDate;
@@ -241,11 +241,11 @@ fn postLastEvent(ex: *Exchange) void {
 
 pub fn handleConn(r: *Reactor, stream: zio.net.Stream) void {
     const c = r.gpa.create(Connection) catch {
-        _ = r.connections.fetchSub(1, .monotonic);
+        _ = r.shared.connections.fetchSub(1, .monotonic);
         return stream.close();
     };
     c.* = .{ .reactor = r, .stream = stream, .conn = .{ .task = r.rt.main_executor.current_task.? } };
-    _ = r.idle.fetchAdd(1, .monotonic);
+    _ = r.shared.idle.fetchAdd(1, .monotonic);
     r.addConn(&c.conn);
     openConn(c) catch |err| {
         switch (err) {
@@ -315,7 +315,7 @@ fn onParkedWake(_: *zio.ev.Loop, completion: *zio.ev.Completion) void {
     const c: *Connection = @ptrCast(@alignCast(completion.userdata.?));
     const r = c.reactor;
     r.resumes.push(&c.resume_node);
-    r.waiter.poke();
+    r.shared.waiter.poke();
 }
 
 /// The task of a connection that was parked.
@@ -348,8 +348,8 @@ fn endConn(c: *Connection) void {
         c.ex.ws_message.deinit(dart_bytes);
         if (c.ex.ws_inflater) |*inflater| inflater.deinit();
         c.ex.ws_inflated.deinit(dart_bytes);
-        _ = r.active.fetchSub(1, .monotonic);
-        _ = r.idle.fetchAdd(1, .monotonic);
+        _ = r.shared.active.fetchSub(1, .monotonic);
+        _ = r.shared.idle.fetchAdd(1, .monotonic);
     }
     if (c.linked) {
         c.link.deinit(r.gpa, !r.destroying);
@@ -358,8 +358,8 @@ fn endConn(c: *Connection) void {
     r.conns.remove(&c.conn.node);
     c.body_store.deinit(r.gpa);
     c.stream.close();
-    _ = r.idle.fetchSub(1, .monotonic);
-    _ = r.connections.fetchSub(1, .monotonic);
+    _ = r.shared.idle.fetchSub(1, .monotonic);
+    _ = r.shared.connections.fetchSub(1, .monotonic);
     r.gpa.destroy(c);
 }
 
@@ -908,7 +908,7 @@ fn openConn(c: *Connection) !void {
     {
         const buffers = try r.takeBuffers();
         errdefer r.giveBuffers(buffers);
-        if (r.server.tls_auth != null) {
+        if (r.server.tls != null) {
             try link.initTls(r.rt.io(), r.gpa, stream);
         } else {
             link.init(r.rt.io(), stream, &buffers.read, &buffers.write);
@@ -917,7 +917,7 @@ fn openConn(c: *Connection) !void {
     }
     c.linked = true;
     link.setWriteTimeout(inactivity(options.write_timeout_ms));
-    if (r.server.tls_auth) |auth| {
+    if (r.server.tls) |server_tls| {
         // The wait for the first byte is idle, as the wait for a request
         // is, and the handshake runs under the header deadline, as the head
         // that follows it does.
@@ -932,11 +932,11 @@ fn openConn(c: *Connection) !void {
         conn.arm(options.header_timeout_ms);
         // The handshake is work, which the stats count as active, as they
         // do a head.
-        _ = r.idle.fetchSub(1, .monotonic);
-        _ = r.active.fetchAdd(1, .monotonic);
+        _ = r.shared.idle.fetchSub(1, .monotonic);
+        _ = r.shared.active.fetchAdd(1, .monotonic);
         defer {
-            _ = r.active.fetchSub(1, .monotonic);
-            _ = r.idle.fetchAdd(1, .monotonic);
+            _ = r.shared.active.fetchSub(1, .monotonic);
+            _ = r.shared.idle.fetchAdd(1, .monotonic);
         }
         // A TLS record opens with its content type, a byte under 32.
         // Anything else is plain HTTP, or nothing a handshake would
@@ -945,7 +945,7 @@ fn openConn(c: *Connection) !void {
             try writeStatusAndClose(link, "400 Bad Request");
             return error.HttpConnectionClosing;
         }
-        link.handshake(r.gpa, auth, r.server.tls_client_auth, &link.buffers.?.read, &link.buffers.?.write) catch |err| {
+        link.handshake(r.gpa, server_tls.auth, server_tls.client_auth, &link.buffers.?.read, &link.buffers.?.write) catch |err| {
             // The alert ztls wrote reaches a peer that already sent its
             // request only through a lingering close. Nothing was written
             // for a failure the peer reported or the socket caused, and when
@@ -1003,12 +1003,12 @@ fn serveRequests(c: *Connection) !void {
             else => return err,
         };
         conn.disarm();
-        _ = r.idle.fetchSub(1, .monotonic);
-        _ = r.active.fetchAdd(1, .monotonic);
+        _ = r.shared.idle.fetchSub(1, .monotonic);
+        _ = r.shared.active.fetchAdd(1, .monotonic);
         // A connection Dart took over counts as active until its end.
         defer if (c.phase == .request) {
-            _ = r.active.fetchSub(1, .monotonic);
-            _ = r.idle.fetchAdd(1, .monotonic);
+            _ = r.shared.active.fetchSub(1, .monotonic);
+            _ = r.shared.idle.fetchAdd(1, .monotonic);
         };
 
         const index = parseHead(head, lines[0..scan.count], &buffers.head_copy, &buffers.slots) catch |err| switch (err) {

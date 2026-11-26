@@ -11,7 +11,6 @@ const HeaderSlot = abi.HeaderSlot;
 const http_date_len = abi.http_date_len;
 const max_head = http.max_head;
 const max_headers = http.max_headers;
-const Waiter = @import("../reactor.zig").Waiter;
 const Events = @import("../reactor.zig").Events;
 const Date = @import("../reactor.zig").Date;
 const SparePool = @import("../reactor.zig").SparePool;
@@ -25,6 +24,8 @@ const Conn = @import("conn.zig").Conn;
 const Connection = @import("conn.zig").Connection;
 const Exchange = @import("conn.zig").Exchange;
 const Server = @import("server.zig").Server;
+const Incoming = @import("../server.zig").Incoming;
+const Shared = @import("../server.zig").Shared;
 const handleConn = @import("conn.zig").handleConn;
 const resumeConn = @import("conn.zig").resumeConn;
 const startWriter = @import("conn.zig").startWriter;
@@ -52,12 +53,6 @@ pub const Fifo = struct {
     }
 };
 
-/// An accepted socket on its way from the acceptor thread to a reactor.
-pub const Incoming = struct {
-    node: Node = .{},
-    stream: zio.net.Stream,
-};
-
 /// A timeout of `ms` milliseconds on the monotonic clock.
 pub fn millis(ms: i64) std.Io.Timeout {
     return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
@@ -67,26 +62,16 @@ pub fn millis(ms: i64) std.Io.Timeout {
 pub const Reactor = struct {
     gpa: std.mem.Allocator,
     server: *Server,
-    slot: u32,
+    shared: Shared = .{},
     rt: *zio.Runtime,
     /// The connection tasks. Cancelled on destroy.
     group: std.Io.Group = .init,
-    /// Sockets from the acceptor thread, spawned at the next tick.
-    incoming: Mpsc = undefined,
     /// Exchanges a handler has not seen yet.
     ready: Fifo = .{},
     events: Events = .{},
     /// The last tick left ready tasks behind, so the next one must come
     /// without a wait.
     pending: bool = false,
-    waiter: Waiter = .{},
-    /// Shared with the acceptor thread, which balances on it.
-    connections: std.atomic.Value(u32) = .init(0),
-    /// Shared with the acceptor thread, which passes over a reactor that
-    /// stopped.
-    accepting: std.atomic.Value(bool) = .init(true),
-    active: std.atomic.Value(u32) = .init(0),
-    idle: std.atomic.Value(u32) = .init(0),
     stop: bool = false,
     /// Destroy is cancelling the connections on the isolate's thread.
     destroying: bool = false,
@@ -144,13 +129,13 @@ pub const Reactor = struct {
     /// Spawns a connection task for every socket the acceptor handed over.
     /// Assumes relic_reactor_tick has bound the executor to this thread.
     pub fn drainIncoming(self: *Reactor) void {
-        while (self.incoming.pop()) |node| {
+        while (self.shared.incoming.pop()) |node| {
             const inc: *Incoming = @fieldParentPtr("node", node);
             const stream = inc.stream;
             self.gpa.destroy(inc);
             resetSpawnStreak(&self.rt.main_executor);
             self.group.concurrent(self.rt.io(), handleConn, .{ self, stream }) catch {
-                _ = self.connections.fetchSub(1, .monotonic);
+                _ = self.shared.connections.fetchSub(1, .monotonic);
                 stream.close();
                 continue;
             };

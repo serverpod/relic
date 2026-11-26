@@ -31,7 +31,7 @@ const DartCall = @import("../fiber.zig").DartCall;
 const Exchange = @import("conn.zig").Exchange;
 const Reactor = @import("reactor.zig").Reactor;
 const Server = @import("server.zig").Server;
-const accept_shortages = &@import("server.zig").accept_shortages;
+const accept_shortages = &@import("../server.zig").accept_shortages;
 const kept_spare_buffers = @import("../reactor.zig").kept_spare_buffers;
 const relic_abort = @import("../fiber.zig").relic_abort;
 const relic_alloc = @import("../fiber.zig").relic_alloc;
@@ -82,7 +82,7 @@ test "registry: a group binds once on port 0 and the last detach stops it" {
 
     const ra = relic_reactor_create(a, 1) orelse return error.AttachFailed;
     const rb = relic_reactor_create(b, 2) orelse return error.AttachFailed;
-    try std.testing.expect(ra.slot != rb.slot);
+    try std.testing.expect(ra.shared.slot != rb.shared.slot);
 
     relic_reactor_destroy(ra);
     // Still registered while one reactor is attached.
@@ -230,20 +230,20 @@ fn checkStopShedsIdle(srv: *Server) !void {
     defer idle.close();
     var out: [4]*ExchangeView = undefined;
     var rounds: usize = 0;
-    while (r.idle.load(.monotonic) == 0 and rounds < 200) : (rounds += 1) {
+    while (r.shared.idle.load(.monotonic) == 0 and rounds < 200) : (rounds += 1) {
         _ = relic_reactor_tick(r, 0, &out, out.len);
         sleepMs(5);
     }
-    try std.testing.expectEqual(1, r.connections.load(.monotonic));
+    try std.testing.expectEqual(1, r.shared.connections.load(.monotonic));
 
     relic_reactor_stop(r);
 
     rounds = 0;
-    while (r.connections.load(.monotonic) != 0 and rounds < 200) : (rounds += 1) {
+    while (r.shared.connections.load(.monotonic) != 0 and rounds < 200) : (rounds += 1) {
         _ = relic_reactor_tick(r, 0, &out, out.len);
         sleepMs(5);
     }
-    try std.testing.expectEqual(0, r.connections.load(.monotonic));
+    try std.testing.expectEqual(0, r.shared.connections.load(.monotonic));
     // The acceptor closes the listener on its way out, a moment after the stop.
     var refused = false;
     rounds = 0;
@@ -336,7 +336,7 @@ test "wait: a tick while the waiter is armed does not lose the next wake" {
     // The waiter announces its wait and parks with no deadline.
     relic_reactor_wait(r);
     sleepMs(50);
-    try std.testing.expect(r.waiter.armed.load(.acquire));
+    try std.testing.expect(r.shared.waiter.armed.load(.acquire));
     // A tick's poll clears the announcement. The wait that ends the
     // drain turn finds the waiter armed and must restore it.
     _ = relic_reactor_tick(r, 0, &out, out.len);
@@ -344,8 +344,8 @@ test "wait: a tick while the waiter is armed does not lose the next wake" {
     // A completion finished on another loop reaches this one as a wake.
     r.rt.main_executor.loop.wake();
     var rounds: usize = 0;
-    while (r.waiter.armed.load(.acquire) and rounds < 100) : (rounds += 1) sleepMs(10);
-    try std.testing.expect(!r.waiter.armed.load(.acquire));
+    while (r.shared.waiter.armed.load(.acquire) and rounds < 100) : (rounds += 1) sleepMs(10);
+    try std.testing.expect(!r.shared.waiter.armed.load(.acquire));
 }
 
 test "tick: a request reaches the ready list on the caller's thread and the response goes out" {
@@ -391,12 +391,12 @@ test "tick: a request reaches the ready list on the caller's thread and the resp
     // idle count shows, within a few ticks.
     client.close();
     rounds = 0;
-    while (r.connections.load(.monotonic) != 0 and rounds < 600) : (rounds += 1) {
+    while (r.shared.connections.load(.monotonic) != 0 and rounds < 600) : (rounds += 1) {
         _ = relic_reactor_tick(r, 0, &out, out.len);
         sleepMs(5);
     }
-    try std.testing.expectEqual(0, r.idle.load(.monotonic));
-    try std.testing.expectEqual(0, r.connections.load(.monotonic));
+    try std.testing.expectEqual(0, r.shared.idle.load(.monotonic));
+    try std.testing.expectEqual(0, r.shared.connections.load(.monotonic));
 }
 
 /// The stacks the reactor's tasks hold. The executor's own cache of free
@@ -696,7 +696,7 @@ fn testServerTakesMore(r: *Reactor, client: TestClient) !void {
         try client.writeAll(&piece);
         _ = relic_reactor_tick(r, 5, &out, out.len);
     }
-    try std.testing.expectEqual(1, r.connections.load(.monotonic));
+    try std.testing.expectEqual(1, r.shared.connections.load(.monotonic));
     client.hangUp();
     try testConnectionsEnd(r);
 }
@@ -822,8 +822,8 @@ test "park: a connection that waits for a request holds no task" {
     try std.testing.expectEqualStrings(test_no_content, try testReceive(r, client, &reply));
     try testRest(r);
     try testStacksBackTo(r, in_handler - 1);
-    try std.testing.expectEqual(1, r.connections.load(.monotonic));
-    try std.testing.expectEqual(1, r.idle.load(.monotonic));
+    try std.testing.expectEqual(1, r.shared.connections.load(.monotonic));
+    try std.testing.expectEqual(1, r.shared.idle.load(.monotonic));
 }
 
 test "park: a parked connection past its deadline is closed" {
@@ -845,7 +845,7 @@ test "park: a parked connection past its deadline is closed" {
     }
     try testConnectionsEnd(r);
     try std.testing.expectEqual(0, r.parked);
-    try std.testing.expectEqual(0, r.idle.load(.monotonic));
+    try std.testing.expectEqual(0, r.shared.idle.load(.monotonic));
 }
 
 test "park: a stopped reactor sheds a parked connection" {
@@ -897,7 +897,7 @@ test "park: a parked WebSocket ends when Dart aborts it" {
     relic_abort(v);
     try testConnectionsEnd(r);
     try std.testing.expectEqual(0, r.parked);
-    try std.testing.expectEqual(0, r.active.load(.monotonic));
+    try std.testing.expectEqual(0, r.shared.active.load(.monotonic));
 }
 
 test "buffers: a trim frees the spare ones no connection needed since the last trim" {
@@ -1081,11 +1081,11 @@ fn testReading(r: *Reactor, ex: *Exchange) !void {
 fn testConnectionsEnd(r: *Reactor) !void {
     var out: [4]*ExchangeView = undefined;
     var rounds: usize = 0;
-    while (r.connections.load(.monotonic) != 0 and rounds < 600) : (rounds += 1) {
+    while (r.shared.connections.load(.monotonic) != 0 and rounds < 600) : (rounds += 1) {
         _ = relic_reactor_tick(r, 0, &out, out.len);
         sleepMs(5);
     }
-    try std.testing.expectEqual(0, r.connections.load(.monotonic));
+    try std.testing.expectEqual(0, r.shared.connections.load(.monotonic));
 }
 
 test "ws: an abort stops the read of a task the sweeper once cancelled" {
