@@ -95,7 +95,7 @@ fn tickForExchange(r: *Reactor) !*ExchangeView {
 /// Ticks until the client has read `expected`, for up to two seconds.
 fn tickForResponse(r: *Reactor, client: TestClient, expected: []const u8) !void {
     var out: [4]*ExchangeView = undefined;
-    var got: [256]u8 = undefined;
+    var got: [2048]u8 = undefined;
     var total: usize = 0;
     const until = deadlineIn(2000);
     while (total < expected.len and nowMs() < until) {
@@ -144,6 +144,43 @@ test "state_machine: a request reaches Dart and its inline response goes out" {
     try tickUntilNoConnections(r);
 }
 
+test "state_machine: the receive after a response polls first, the first one after accept does not" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try tickUntil(r, 3000, r, hasConnection);
+    const c = r.conns.items[0] orelse return error.NoConnection;
+    try std.testing.expect(c.recv_busy);
+    try std.testing.expect(!c.recv.flags.poll_first);
+
+    try client.writeAll("GET /a HTTP/1.1\r\nHost: t\r\n\r\n");
+    respondInline(try tickForExchange(r), no_content);
+    try tickForResponse(r, client, no_content);
+    try std.testing.expect(c.recv_busy);
+    try std.testing.expect(c.recv.flags.poll_first);
+}
+
+test "state_machine: the receive that watches the peer while Dart holds the exchange polls first" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET /a HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    const c: *Conn = @fieldParentPtr("view", v);
+    m.api.relic_watch(v);
+    try tickUntil(r, 2000, c, isWatched);
+    try std.testing.expect(c.recv.flags.poll_first);
+
+    respondInline(v, no_content);
+    try tickForResponse(r, client, no_content);
+}
+
 /// Ticks until `done(arg)` holds, for up to `ms` milliseconds. Hands out
 /// no exchange the test waits for.
 fn tickUntil(r: *Reactor, ms: i64, arg: anytype, comptime done: fn (@TypeOf(arg)) bool) !void {
@@ -154,6 +191,10 @@ fn tickUntil(r: *Reactor, ms: i64, arg: anytype, comptime done: fn (@TypeOf(arg)
         sleepMs(1);
     }
     if (!done(arg)) return error.Timeout;
+}
+
+fn hasConnection(r: *Reactor) bool {
+    return r.live == 1;
 }
 
 fn targetOf(v: *ExchangeView) []const u8 {
@@ -260,6 +301,41 @@ test "state_machine: pipelined requests are answered in order on one connection"
     try std.testing.expectEqualStrings("/b", b.head[b.target_off .. b.target_off + b.target_len]);
     respondInline(b, no_content);
     try tickForResponse(r, client, no_content ++ no_content);
+
+    client.close();
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: pipelined requests past the read buffer are all answered" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    // The receive after accept waits on the socket. Then 24 requests of
+    // about 1 KiB are all queued before the next tick: a read fills the
+    // buffer and leaves the rest, with no readiness edge to come for it.
+    const count = 24;
+    const pad: [990]u8 = @splat('p');
+    const request = "GET /p HTTP/1.1\r\nHost: t\r\nX-Pad: " ++ pad ++ "\r\n\r\n";
+    comptime std.debug.assert(count * request.len > @import("../http.zig").max_head);
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try tickUntil(r, 3000, r, hasConnection);
+    var out: [4]*ExchangeView = undefined;
+    for (0..3) |_| _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+    for (0..count) |_| try client.writeAll(request);
+    // Loopback can deliver a write after it returns.
+    sleepMs(50);
+    for (0..count) |_| {
+        const v = try tickForExchange(r);
+        try std.testing.expectEqualStrings("/p", v.head[v.target_off .. v.target_off + v.target_len]);
+        respondInline(v, no_content);
+    }
+    const answers: [count * no_content.len]u8 = comptime answers: {
+        var bytes: [count * no_content.len]u8 = undefined;
+        for (0..count) |i| @memcpy(bytes[i * no_content.len ..][0..no_content.len], no_content);
+        break :answers bytes;
+    };
+    try tickForResponse(r, client, &answers);
 
     client.close();
     try tickUntilNoConnections(r);
