@@ -219,13 +219,15 @@ jobs:
           flags: relic_native
 
   zig_tests:
-    name: Run Zig Tests (${{ matrix.os }})
+    name: Run Zig Tests (${{ matrix.os }}, ${{ matrix.core }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
+        # Each connection core, whichever one build.zig defaults to.
+        core: [fiber, state_machine]
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
@@ -240,21 +242,25 @@ jobs:
       # panics here.
       - name: Run Zig Tests
         working-directory: packages/relic_native
-        run: zig build test --summary all
+        run: zig build test -Dcore=${{ matrix.core }} --summary all
 
       # zio takes io_uring where the kernel allows it, as these runners do.
       # Its epoll fallback gets a run of its own.
       - name: Run Zig Tests On Epoll
         if: ${{ matrix.os == 'ubuntu-latest' }}
         working-directory: packages/relic_native
-        run: zig build test -Dbackend=epoll --summary all
+        run: zig build test -Dcore=${{ matrix.core }} -Dbackend=epoll --summary all
 
   # Only the Zig tests: a sanitizer runtime has to be in the process from
   # the start, and the Dart VM dlopens the library long after that.
   zig_tsan:
-    name: Run Zig Tests Under ThreadSanitizer
+    name: Run Zig Tests Under ThreadSanitizer (${{ matrix.core }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        core: [fiber, state_machine]
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
@@ -266,11 +272,11 @@ jobs:
 
       - name: Run Zig Tests Under TSan
         working-directory: packages/relic_native
-        run: zig build test -Dsanitize-thread --summary all
+        run: zig build test -Dsanitize-thread -Dcore=${{ matrix.core }} --summary all
 
       - name: Run Zig Tests Under TSan On Epoll
         working-directory: packages/relic_native
-        run: zig build test -Dsanitize-thread -Dbackend=epoll --summary all
+        run: zig build test -Dsanitize-thread -Dcore=${{ matrix.core }} -Dbackend=epoll --summary all
 
   docs-markdown-lint:
     name: Markdown lint for docs
