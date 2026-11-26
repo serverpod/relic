@@ -288,14 +288,14 @@ fn sweep(r: *Reactor) void {
 }
 
 /// Copies the reactor's Date over the value Dart left in the response
-/// head, in the write buffer for an inline response or in `resp_head`.
+/// head, in the write buffer for an inline response or in `resp.head`.
 pub fn stampDate(r: *Reactor, ex: *Exchange, w: *std.Io.Writer) void {
     const at = ex.view.date_off;
     if (at == 0) return;
     const end = at + http_date_len;
-    if (ex.resp_inline_len != 0) {
-        if (end <= ex.resp_inline_len) @memcpy(w.buffer[at..end], &r.date.text);
-    } else if (ex.resp_head) |head| {
-        if (end <= ex.resp_head_len) @memcpy(head[at..end], &r.date.text);
+    if (ex.resp.inline_len != 0) {
+        if (end <= ex.resp.inline_len) @memcpy(w.buffer[at..end], &r.date.text);
+    } else if (ex.resp.head) |head| {
+        if (end <= ex.resp.head_len) @memcpy(head[at..end], &r.date.text);
     }
 }
