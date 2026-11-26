@@ -9,6 +9,7 @@ const abi = @import("../abi.zig");
 const http = @import("../http.zig");
 const ws = @import("../ws.zig");
 const ExchangeView = abi.ExchangeView;
+const peerBytes = abi.peerBytes;
 const max_headers = http.max_headers;
 const off = http.off;
 const parseHead = http.parseHead;
@@ -1824,13 +1825,4 @@ fn peerWatcher(link: *Link, ex: *Exchange) void {
             postExchangeEvent(ex);
         }
     };
-}
-
-fn peerBytes(peer: zio.net.IpAddress) [16]u8 {
-    var out: [16]u8 = @splat(0);
-    switch (peer.getFamily()) {
-        .ipv4 => @memcpy(out[0..4], std.mem.asBytes(&peer.in.addr)),
-        .ipv6 => @memcpy(out[0..16], &peer.in6.addr),
-    }
-    return out;
 }

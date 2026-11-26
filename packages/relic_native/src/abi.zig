@@ -1,7 +1,8 @@
 //! The structs relic_native shares with Dart over the C ABI, mirrored
-//! in lib/src/bindings.dart.
+//! in lib/src/bindings.dart, and what fills them.
 
 const std = @import("std");
+const zio = @import("zio");
 
 // FFI-visible layout, mirrored by Dart structs in lib/src/bindings.dart.
 // test/bindings_layout_test.dart holds the Dart structs to their sizes.
@@ -115,6 +116,17 @@ pub const ExchangeView = extern struct {
     /// its own Date.
     date_off: u32 = 0,
 };
+
+/// `peer`'s address as ExchangeView.remote_addr holds it: 4 or 16 bytes
+/// in network order, zeros after.
+pub fn peerBytes(peer: zio.net.IpAddress) [16]u8 {
+    var out: [16]u8 = @splat(0);
+    switch (peer.getFamily()) {
+        .ipv4 => @memcpy(out[0..4], std.mem.asBytes(&peer.in.addr)),
+        .ipv6 => @memcpy(out[0..16], &peer.in6.addr),
+    }
+    return out;
+}
 
 /// The bytes of an IMF-fixdate (RFC 9110 5.6.7).
 pub const http_date_len = 29;
