@@ -113,7 +113,7 @@ pub fn watch(v: *ExchangeView) void {
 
 pub fn abort(v: *ExchangeView) void {
     const c = connOf(v);
-    c.answer = .abort;
+    c.aborted = true;
     c.reactor.markDirty(c);
 }
 

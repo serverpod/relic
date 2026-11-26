@@ -13,6 +13,12 @@
 //! that streams in is decoded out of the read buffer into chunks for Dart,
 //! at most `in_credit` ahead of what Dart has taken.
 //!
+//! A connection Dart takes over carries bytes both ways from then on, with
+//! the same queues: what the peer sends goes to Dart in chunks, at most
+//! `in_credit` ahead, and what Dart writes goes out in order. Its end
+//! stops the read, writes what Dart queued, and posts the last event,
+//! after which Dart never looks at the view again.
+//!
 //! A connection ends by cancelling what it has in flight and closing the
 //! socket through the loop once every completion is back. Dart may still
 //! hold the view then, until it answers, so the memory goes only when
@@ -47,6 +53,10 @@ const lingering_close_ms = 1000;
 
 /// The byte runs one send takes from the queue at most.
 const max_iov = 16;
+
+/// How long the end of a connection Dart took over waits for what Dart
+/// queued to go out, in milliseconds.
+pub const last_write_wait_ms = 1000;
 
 /// One piece of a streamed request body for Dart, which takes it with
 /// relic_read_chunk and frees `ptr` with relic_free.
@@ -89,6 +99,9 @@ pub const Mark = enum {
     /// A status this side answered with is out, and a lingering close
     /// follows.
     linger,
+    /// What Dart wrote to a raw connection is out, and the connection
+    /// ends.
+    raw_end,
 };
 
 pub const Conn = struct {
@@ -182,6 +195,14 @@ pub const Conn = struct {
     watched: bool = false,
     /// What the connection does once its response is out.
     after_send: AfterSend = .next_request,
+    /// What Dart took the connection over as, for the rest of its life.
+    takeover: Takeover = .none,
+    /// Dart dropped the exchange, or the connection it took over.
+    aborted: bool = false,
+    /// Nothing more is read from the peer of a connection Dart took over.
+    peer_done: bool = false,
+    /// The end of a raw connection is queued behind what Dart wrote to it.
+    raw_end_queued: bool = false,
 
     /// Listed in the reactor's `ready` or `dirty`.
     in_ready: bool = false,
@@ -204,9 +225,6 @@ pub const Conn = struct {
     /// The socket is closed and the connection out of the reactor's live
     /// count.
     socket_gone: bool = false,
-    /// Dart may look at the view for good. The reactor frees the
-    /// connection when it is destroyed.
-    keep_memory: bool = false,
 
     pub const Stage = enum {
         /// Waiting for the first byte of a request, with a receive in
@@ -225,17 +243,35 @@ pub const Conn = struct {
         /// Reading and dropping what the peer still sends after this side
         /// shut its send side.
         lingering,
+        /// Dart took the connection over, and bytes go both ways.
+        taken,
+        /// A connection Dart took over is ending. Nothing is read, and
+        /// what Dart queued goes out, for last_write_wait_ms at most.
+        ending,
         /// Waiting for what is in flight to come back, then for the close.
         closing,
         /// The socket is closed. The memory waits for Dart to let go.
         closed,
     };
 
-    const Rx = enum { idle, header, body, linger };
+    const Rx = enum { idle, header, body, linger, last_write };
 
-    const Cancel = enum { none, rest, deadline, close };
+    const Cancel = enum {
+        none,
+        rest,
+        deadline,
+        close,
+        /// The read of a connection Dart took over stopped for its end.
+        stop,
+    };
 
-    pub const Answer = enum { none, inline_response, full, abort, stream, hijack, upgrade };
+    pub const Answer = enum { none, inline_response, full, stream, hijack, upgrade };
+
+    pub const Takeover = enum {
+        none,
+        /// A raw byte channel, after relic_hijack.
+        raw,
+    };
 
     const AfterSend = enum { next_request, close };
 
@@ -322,6 +358,7 @@ pub const Conn = struct {
         }
         if (c.rx_at != 0 and c.rx_at <= now) {
             c.rx_at = 0;
+            if (c.takeover != .none) return c.takenDeadline(now);
             c.aux_at = 0;
             if (c.recv_busy) {
                 c.cancel = .deadline;
@@ -338,7 +375,8 @@ pub const Conn = struct {
             c.aux_at = 0;
             // Quiet for a while: the buffers go back and a poll of the
             // socket waits in place of the receive.
-            if (c.stage == .idle and c.recv_busy and c.rpos == c.rend and c.cancel == .none) {
+            const waiting = c.stage == .idle or c.stage == .taken;
+            if (waiting and c.recv_busy and c.rpos == c.rend and c.cancel == .none) {
                 c.cancel = .rest;
                 c.reactor.loop.cancel(&c.recv.c);
             }
@@ -409,12 +447,13 @@ pub const Conn = struct {
             c.rend += @intCast(n);
             return c.pumpBody(now);
         }
+        if (c.takeover != .none) return c.takenReceived(result, cancel, now);
         const n = result catch |err| {
             if (err != error.Canceled) return c.close();
             return switch (cancel) {
                 .rest => c.rest(),
                 .deadline => c.timedOut(),
-                .none, .close => c.close(),
+                .none, .close, .stop => c.close(),
             };
         };
         // The deadline passed before the input came, which a receive that
@@ -458,7 +497,7 @@ pub const Conn = struct {
                 c.rend = 0;
                 c.postRecv();
             },
-            .discarding, .closing, .closed => {},
+            .discarding, .taken, .ending, .closing, .closed => {},
         }
     }
 
@@ -471,9 +510,10 @@ pub const Conn = struct {
     }
 
     /// Gives the buffers back and waits on a poll of the socket for the
-    /// next request.
+    /// next request, or the next input of a connection Dart took over.
     fn rest(c: *Conn) void {
-        if (c.stage != .idle or c.rpos != c.rend) return c.postRecv();
+        const quiet = (c.stage == .idle or c.stage == .taken) and c.rpos == c.rend;
+        if (!quiet) return c.postRecv();
         c.giveBuffers();
         c.poll = .init(c.stream.socket.handle, .recv);
         c.poll.c.userdata = c;
@@ -494,6 +534,7 @@ pub const Conn = struct {
 
     fn woken(c: *Conn, result: ev.NetPoll.Error!void, cancel: Cancel) void {
         if (c.stage == .closing or c.stage == .closed) return;
+        if (c.takeover != .none) return c.takenWoken(result);
         result catch return c.close();
         if (cancel != .none) return c.close();
         if (!c.takeBuffers()) return c.close();
@@ -636,6 +677,7 @@ pub const Conn = struct {
         c.watch = false;
         c.watched = false;
         c.answer = .none;
+        c.aborted = false;
         c.streaming = false;
         c.resp.chunked = false;
         c.dart_finished = false;
@@ -806,12 +848,6 @@ pub const Conn = struct {
         if (c.socket_gone or c.stage == .closing or c.stage == .closed) return c.applyDartGone(answer);
         switch (answer) {
             .none => {},
-            .abort => {
-                c.dart_holds = false;
-                c.freeResponse();
-                c.dropDartOutput();
-                return c.close();
-            },
             .inline_response => {
                 c.dart_holds = false;
                 const buffers = c.buffers.?;
@@ -840,16 +876,20 @@ pub const Conn = struct {
                 c.streaming = true;
                 c.pushResponseHead(.none);
             },
-            // Not served yet: Dart hears the connection is gone, and the
-            // memory stays until destroy, since Dart may still look at the
-            // view.
-            .hijack, .upgrade => {
-                c.dart_holds = false;
-                c.reactor.postLastEvent(c);
-                c.keep_memory = true;
+            .hijack => c.openRaw(),
+            // Not served yet: Dart hears the connection is gone.
+            .upgrade => {
+                c.letGo();
                 c.freeResponse();
                 return c.close();
             },
+        }
+        if (c.takeover != .none) return c.applyTaken(now);
+        if (c.aborted) {
+            c.dart_holds = false;
+            c.freeResponse();
+            c.dropDartOutput();
+            return c.close();
         }
         if (c.streaming) c.moveDartOutput();
         if (c.stage == .closing or c.stage == .closed) return;
@@ -869,16 +909,19 @@ pub const Conn = struct {
             .none => {},
             // The stream fails at once, as one whose write failed.
             .stream => c.failDartOutput(),
+            // Dart holds the view of a connection it takes over until the
+            // last event.
+            .hijack, .upgrade => c.letGo(),
             else => c.dart_holds = false,
         }
         // A watch Dart asked for after the close hears of it at once.
-        if (c.watch and !c.watched) {
+        if (c.watch and !c.watched and c.takeover == .none) {
             c.watched = true;
             c.reactor.postEvent(c);
         }
         c.freeResponse();
         c.dropDartOutput();
-        if (c.dart_finished) c.dart_holds = false;
+        if (c.takeover == .none and (c.aborted or c.dart_finished)) c.dart_holds = false;
         if (c.socket_gone and !c.dart_holds and !c.in_ready) c.free();
     }
 
@@ -887,6 +930,243 @@ pub const Conn = struct {
         if (c.view.write_failed != 0) return;
         c.view.write_failed = 1;
         c.reactor.postEvent(c);
+    }
+
+    /// Posts the last event of a connection Dart took over, after which
+    /// Dart never looks at the view again.
+    fn letGo(c: *Conn) void {
+        if (!c.dart_holds) return;
+        c.dart_holds = false;
+        c.reactor.postLastEvent(c);
+    }
+
+    /// Makes the connection a raw byte channel between the peer and Dart.
+    /// What the peer sent after the request is the first of it.
+    fn openRaw(c: *Conn) void {
+        c.takeover = .raw;
+        c.freeResponse();
+        if (c.pumping) {
+            // Dart hijacks once it read the body, so this stops nothing
+            // that Dart still waits for.
+            c.pumping = false;
+            c.body = .none;
+            c.next_pos = c.body_pos;
+            if (c.chunk_buf) |buf| dart_bytes.free(buf);
+            c.chunk_buf = null;
+            c.chunk_fill = 0;
+        }
+        c.rpos = c.next_pos;
+        c.stage = .taken;
+    }
+
+    /// Applies what Dart did to a connection it took over: what it wrote
+    /// goes out, an abort ends the connection, and the credit Dart gave
+    /// back lets the read go on.
+    fn applyTaken(c: *Conn, now: i64) void {
+        switch (c.stage) {
+            .taken => {
+                if (c.aborted) return c.endTaken(now);
+                c.moveTakenOutput(now);
+                if (c.stage != .taken) return;
+                c.flush(now);
+                if (c.stage == .taken and !c.recv_busy and !c.poll_busy) c.takenFeed(now);
+            },
+            .ending => {
+                if (c.aborted and c.takeover == .raw) {
+                    c.dropDartOutput();
+                    return c.close();
+                }
+                if (c.view.write_failed == 0) c.moveTakenOutput(now) else c.dropDartOutput();
+                c.flush(now);
+                c.endIfWritten(now);
+            },
+            else => c.dropDartOutput(),
+        }
+    }
+
+    /// Moves what Dart wrote since the last tick to what goes out.
+    fn moveTakenOutput(c: *Conn, now: i64) void {
+        switch (c.takeover) {
+            .none => {},
+            .raw => c.moveRawOutput(now),
+        }
+    }
+
+    /// Moves the bytes Dart wrote to a raw connection to what goes out,
+    /// and once Dart closed its sink, the end of the connection behind
+    /// them.
+    fn moveRawOutput(c: *Conn, now: i64) void {
+        while (c.dart_out_head) |s| {
+            c.dart_out_head = s.next;
+            if (c.dart_out_head == null) c.dart_out_tail = null;
+            if (c.view.write_failed != 0 or c.raw_end_queued) {
+                c.releaseSeg(s);
+            } else {
+                c.pushSeg(s);
+            }
+        }
+        if (!c.dart_finished or c.raw_end_queued) return;
+        // Nothing goes out after a failed write.
+        if (c.view.write_failed != 0) return c.endTaken(now);
+        c.raw_end_queued = true;
+        c.seg_end = .{ .mark = .raw_end };
+        c.pushSeg(&c.seg_end);
+    }
+
+    /// Hands Dart what the peer sent, as far as its credit goes, and
+    /// receives more once it has all of it.
+    fn takenFeed(c: *Conn, now: i64) void {
+        switch (c.takeover) {
+            .none => {},
+            .raw => c.rawFeed(now),
+        }
+    }
+
+    /// Hands what `buffers.read` holds of a raw connection to Dart, a
+    /// chunk at a time while it has credit.
+    fn rawFeed(c: *Conn, now: i64) void {
+        if (c.peer_done) return;
+        const buffers = c.buffers orelse return;
+        while (c.rpos < c.rend) {
+            if (c.in_pending >= in_credit) return;
+            const n = @min(c.rend - c.rpos, in_chunk_size);
+            const data = dart_bytes.dupe(u8, buffers.read[c.rpos..][0..n]) catch return c.takenReadEnded(now, false);
+            c.rpos += n;
+            c.pushInbound(.{ .ptr = data.ptr, .len = n });
+        }
+        c.takenRecv(now);
+    }
+
+    /// Receives more of what the peer of a connection Dart took over
+    /// sends. One that waits with nothing buffered gives its buffers back
+    /// after rest_after_ms.
+    fn takenRecv(c: *Conn, now: i64) void {
+        if (c.recv_busy or c.poll_busy) return;
+        if (c.rpos == c.rend) {
+            c.aux_at = now + rest_after_ms;
+            c.schedule();
+        }
+        c.postRecv();
+    }
+
+    /// A receive of a connection Dart took over came back.
+    fn takenReceived(c: *Conn, result: ev.NetRecv.Error!usize, cancel: Cancel, now: i64) void {
+        // Reading stopped for the end.
+        if (c.stage != .taken) return;
+        const n = result catch |err| {
+            if (err == error.Canceled and cancel == .rest) return c.rest();
+            return c.takenReadEnded(now, false);
+        };
+        if (n == 0) return c.takenReadEnded(now, true);
+        c.rend += @intCast(n);
+        c.takenFeed(now);
+    }
+
+    /// The poll of a connection Dart took over came back: input is there,
+    /// and the buffers come back for it.
+    fn takenWoken(c: *Conn, result: ev.NetPoll.Error!void) void {
+        // Reading stopped for the end.
+        if (c.stage != .taken) return;
+        const now = nowMs();
+        result catch return c.takenReadEnded(now, false);
+        if (!c.takeBuffers()) return c.close();
+        c.takenFeed(now);
+    }
+
+    /// The peer hung up, `eof`, or a read failed. Nothing more is read.
+    /// Dart gets the end of a raw connection's stream, and the connection
+    /// stays for what Dart still writes.
+    fn takenReadEnded(c: *Conn, now: i64, eof: bool) void {
+        _ = now;
+        c.peer_done = true;
+        c.aux_at = 0;
+        c.pushInbound(.{ .ptr = null, .len = 0, .last = true, .ok = eof });
+        if (!c.recv_busy and c.rpos == c.rend) c.giveBuffers();
+    }
+
+    /// A deadline of a connection Dart took over passed.
+    fn takenDeadline(c: *Conn, now: i64) void {
+        switch (c.rx) {
+            .last_write => c.endWritten(now),
+            else => c.close(),
+        }
+    }
+
+    /// A write to a connection Dart took over failed, or stalled past the
+    /// write timeout, and nothing more goes out. A raw connection tells
+    /// Dart, and ends once Dart closes its sink or aborts.
+    fn takenWriteFailed(c: *Conn, now: i64) void {
+        c.tx_at = 0;
+        if (c.view.write_failed == 0) {
+            c.view.write_failed = 1;
+            if (c.takeover == .raw) c.reactor.postEvent(c);
+        }
+        // The queue goes once the send in flight is back.
+        if (c.send_busy) return c.reactor.loop.cancel(&c.send.c);
+        c.dropQueue();
+        c.dropDartOutput();
+        switch (c.stage) {
+            .taken => if (c.dart_finished) c.endTaken(now),
+            .ending => c.endWritten(now),
+            else => {},
+        }
+    }
+
+    /// Ends a connection Dart took over. Reading stops, and what Dart
+    /// queued goes out, unless a write failed or Dart dropped a raw
+    /// connection, for last_write_wait_ms at most. Then it closes.
+    fn endTaken(c: *Conn, now: i64) void {
+        if (c.stage != .taken) return;
+        c.stage = .ending;
+        c.aux_at = 0;
+        c.stopReading();
+        if (c.takeover == .raw and c.aborted) {
+            c.dropDartOutput();
+            return c.close();
+        }
+        if (c.view.write_failed == 0) c.moveTakenOutput(now) else c.dropDartOutput();
+        c.rx = .last_write;
+        c.rx_at = now + last_write_wait_ms;
+        c.schedule();
+        c.flush(now);
+        c.endIfWritten(now);
+    }
+
+    /// Moves an ending connection on once what Dart queued is out.
+    fn endIfWritten(c: *Conn, now: i64) void {
+        if (c.stage != .ending or c.send_busy or c.out_head != null) return;
+        c.endWritten(now);
+    }
+
+    /// What Dart queued is out, or the wait for it is over.
+    fn endWritten(c: *Conn, now: i64) void {
+        _ = now;
+        c.rx_at = 0;
+        c.close();
+    }
+
+    /// Stops reading the peer. What is in flight is cancelled, and its
+    /// completion does nothing.
+    fn stopReading(c: *Conn) void {
+        const loop = &c.reactor.loop;
+        if (c.recv_busy) {
+            c.cancel = .stop;
+            loop.cancel(&c.recv.c);
+        }
+        if (c.poll_busy) {
+            c.cancel = .stop;
+            loop.cancel(&c.poll.c);
+        }
+    }
+
+    /// Ends the connection as the reactor is destroyed. One Dart took
+    /// over writes what it queued first, and the others close at once.
+    pub fn takeDown(c: *Conn, now: i64) void {
+        switch (c.stage) {
+            .taken => c.endTaken(now),
+            .ending => {},
+            else => c.close(),
+        }
     }
 
     fn startResponse(c: *Conn, now: i64) void {
@@ -1042,8 +1322,9 @@ pub const Conn = struct {
 
     fn sent(c: *Conn, result: ev.NetSend.Error!usize) void {
         if (c.stage == .closing or c.stage == .closed) return;
-        const n = result catch return c.sendFailed();
         const now = nowMs();
+        if (c.takeover != .none and c.view.write_failed != 0) return c.takenWriteFailed(now);
+        const n = result catch return c.sendFailed();
         c.tx_at = 0;
         var left = n;
         while (c.out_head) |s| {
@@ -1060,6 +1341,7 @@ pub const Conn = struct {
             if (c.stage == .closing or c.stage == .closed) return;
         }
         c.flush(now);
+        c.endIfWritten(now);
     }
 
     fn fireMark(c: *Conn, mark: Mark, now: i64) void {
@@ -1067,16 +1349,20 @@ pub const Conn = struct {
             .none => {},
             .chunk => {
                 c.view.chunks_written += 1;
-                c.reactor.postEvent(c);
+                // Once Dart closed the sink of a raw connection, the last
+                // event is the only one it gets.
+                if (c.takeover != .raw or !c.dart_finished) c.reactor.postEvent(c);
             },
             .response_done => c.responseSent(now),
             .linger => c.linger(),
+            .raw_end => c.endTaken(now),
         }
     }
 
     /// A send failed or stalled past the write timeout. Dart hears of it
     /// on a streamed response, and the connection ends.
     fn sendFailed(c: *Conn) void {
+        if (c.takeover != .none) return c.takenWriteFailed(nowMs());
         if (c.streaming and c.dart_holds and !c.out_failed) {
             c.out_failed = true;
             c.view.write_failed = 1;
@@ -1206,7 +1492,7 @@ pub const Conn = struct {
         c.rx_at = 0;
         c.tx_at = 0;
         c.aux_at = 0;
-        if (c.dart_holds) c.tellDartGone();
+        if (c.dart_holds and c.takeover == .none) c.tellDartGone();
         c.pumping = false;
         // The body store stays until free, since a receive may still be
         // writing into it.
@@ -1256,6 +1542,7 @@ pub const Conn = struct {
     /// The socket is closed. The connection goes once Dart has let go.
     fn closed(c: *Conn) void {
         const r = c.reactor;
+        if (c.takeover != .none) c.letGo();
         // Dart may still read the view and take chunks until it lets go.
         if (!c.dart_holds) {
             c.freeInbound();
@@ -1264,11 +1551,6 @@ pub const Conn = struct {
         _ = r.shared.idle.fetchSub(1, .monotonic);
         _ = r.shared.connections.fetchSub(1, .monotonic);
         c.socket_gone = true;
-        if (c.keep_memory) {
-            // Out of the live count, and left in its slot for destroy.
-            r.live -= 1;
-            return;
-        }
         r.detach(c);
         if (!c.dart_holds and !c.dirty and !c.in_ready) c.free();
     }
