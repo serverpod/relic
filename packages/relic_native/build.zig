@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) void {
     // there and 17% off the CPU a request in the sweep of 2026-11-29.
     const backend: ?[]const u8 = b.option([]const u8, "backend", "zio's event loop backend: poll, linux, epoll, kqueue, io_uring or iocp (default: epoll on Linux, else the platform's)") orelse
         if (target.result.os.tag == .linux) "epoll" else null;
-    const core = b.option(Core, "core", "The connection core: fiber or state_machine (default fiber)") orelse .fiber;
+    const core = b.option(Core, "core", "The connection core: fiber or state_machine (default state_machine)") orelse .state_machine;
     const root_source = b.path(switch (core) {
         .fiber => "src/fiber.zig",
         .state_machine => "src/state_machine.zig",

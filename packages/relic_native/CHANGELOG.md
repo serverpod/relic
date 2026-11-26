@@ -2,9 +2,27 @@
 - feat: A WebSocket whose upgrade asks for it with
   `WebSocketUpgrade.compression` is compressed with permessage-deflate
   (RFC 7692). zlib 1.3.1 is built into the library
+- fix: A handler that read `Request.cancelled` and streams its response
+  is told when the client resets the connection. `cancelled` completes,
+  the response body stream is cancelled and a graceful `close()` returns
+- perf: A state machine serves each connection, in place of a task with
+  a stack of its own. The isolate's thread drives it as before, in the
+  ticks between its Dart work
+- perf: On Linux the server waits for its sockets with epoll, in place
+  of io_uring, where a request at a low rate woke one thread more
+- perf: An idle drain lingers for a millisecond while a budget covers
+  it, and for 100 us otherwise. The budget lets the lingers hold the
+  event loop past their 100 us for an eighth of the time that passes
+- perf: A drain parks without a linger once one linger in eight or
+  fewer catches a request. One idle drain in 16 still lingers, to see
+  when lingers catch again
 - perf: A WebSocket handler gets the messages of one read back to back,
   in one microtask. A microtask it schedules for one of them runs after
   the last
+- build: AWS-LC's libssl runs the TLS handshake and the records, through
+  a [fork of ztls](https://github.com/nielsenko/ztls) whose session
+  works on the connection's own buffers. `bind` throws a `TlsException`
+  for an RSA key under 2048 bits
 
 ## 2.0.1
 - fix: The request body takes its type from `relic_core`, and a request
