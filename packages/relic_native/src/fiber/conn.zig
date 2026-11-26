@@ -9,6 +9,7 @@ const abi = @import("../abi.zig");
 const http = @import("../http.zig");
 const ws = @import("../ws.zig");
 const ExchangeView = abi.ExchangeView;
+const Response = @import("../exports.zig").Response;
 const peerBytes = abi.peerBytes;
 const max_headers = http.max_headers;
 const off = http.off;
@@ -25,7 +26,6 @@ const body_store_keep = http.body_store_keep;
 const ws_control_max = ws.ws_control_max;
 const WsOpcode = ws.WsOpcode;
 const WsKind = ws.WsKind;
-const WsDeflate = ws.WsDeflate;
 const deflate_tail = ws.deflate_tail;
 const Deflater = ws.Deflater;
 const Inflater = ws.Inflater;
@@ -80,31 +80,14 @@ pub const Exchange = struct {
     reactor: *Reactor,
     // The relic_respond functions, relic_abort, relic_hijack and
     // relic_ws_upgrade set the answer before `done`.
-    /// Status line, headers and CRLF, encoded by Dart into the first
-    /// `resp_head_len` of `resp_head_cap` bytes. Owned here.
-    resp_head: ?[*]u8 = null,
-    resp_head_cap: u32 = 0,
-    resp_head_len: u32 = 0,
-    /// The body, owned here, or null for a streamed or inline one.
-    resp_body: ?[*]u8 = null,
-    resp_body_len: u64 = 0,
-    /// The bytes of a response Dart wrote into the view's `scratch`, or 0.
-    resp_inline_len: u32 = 0,
+    resp: Response = .{},
     /// The body follows through relic_write_chunk.
     resp_streamed: bool = false,
-    /// Chunked transfer coding on the wire, for a length Dart did not know.
-    resp_chunked: bool = false,
-    close_after: bool = false,
     aborted: bool = false,
     /// Dart took the connection as a raw byte channel.
     hijacked: bool = false,
     /// Dart made the connection a WebSocket.
     upgraded: bool = false,
-    /// A WebSocket message over this many bytes closes the connection
-    /// with 1009.
-    ws_max_message: u32 = 0,
-    /// The permessage-deflate terms of a WebSocket, or off.
-    ws_deflate: WsDeflate = .{},
     /// The exchange's events, which its tasks wait on. See Signals.
     signals: Signals = .{},
     /// Outbound chunks. A streamed body sets `out_ready` after every push.
@@ -1090,8 +1073,8 @@ fn serveRequests(c: *Connection) !void {
 
         defer {
             if (pump) |*p| _ = p.cancel(ioOf(ex));
-            if (ex.resp_head) |p| dart_bytes.free(p[0..ex.resp_head_cap]);
-            if (ex.resp_body) |p| dart_bytes.free(p[0..@intCast(ex.resp_body_len)]);
+            if (ex.resp.head) |p| dart_bytes.free(p[0..ex.resp.head_cap]);
+            if (ex.resp.body) |p| dart_bytes.free(p[0..@intCast(ex.resp.body_len)]);
             freeChunks(ex.reactor.gpa, &ex.in);
         }
         if (ex.upgraded) {
@@ -1110,7 +1093,7 @@ fn serveRequests(c: *Connection) !void {
                 if (body_unread and !discardBody(link, body_reader, content_length, options.body_timeout_ms)) {
                     return error.ReadFailed;
                 }
-                if (ex.resp_head) |p| try w.writeAll(p[0..ex.resp_head_len]);
+                if (ex.resp.head) |p| try w.writeAll(p[0..ex.resp.head_len]);
                 try w.flush();
             }
             c.phase = .web_socket;
@@ -1137,30 +1120,30 @@ fn serveRequests(c: *Connection) !void {
                     postExchangeEvent(ex);
                     drainOutbound(ex);
                 }
-                if (ex.resp_head) |p| try w.writeAll(p[0..ex.resp_head_len]);
+                if (ex.resp.head) |p| try w.writeAll(p[0..ex.resp.head_len]);
             }
             const finished = pumpResponseBody(ex, w);
             if (!finished) return;
-        } else if (ex.resp_inline_len != 0) {
+        } else if (ex.resp.inline_len != 0) {
             // Dart wrote the whole response into the write buffer, so it
             // goes out as it lies there, under the sweeper's deadline.
             link.setWriteTimeout(.none);
             conn.arm(options.write_timeout_ms);
-            w.end = ex.resp_inline_len;
+            w.end = ex.resp.inline_len;
             try w.flush();
             conn.disarm();
             link.setWriteTimeout(inactivity(options.write_timeout_ms));
-        } else if (ex.resp_body_len > swept_write_max) {
-            if (ex.resp_head) |p| try w.writeAll(p[0..ex.resp_head_len]);
-            if (ex.resp_body) |p| try w.writeAll(p[0..@intCast(ex.resp_body_len)]);
+        } else if (ex.resp.body_len > swept_write_max) {
+            if (ex.resp.head) |p| try w.writeAll(p[0..ex.resp.head_len]);
+            if (ex.resp.body) |p| try w.writeAll(p[0..@intCast(ex.resp.body_len)]);
             try w.flush();
         } else {
             // A small response goes out under one deadline the sweeper
             // holds, in place of a timeout on every send.
             link.setWriteTimeout(.none);
             conn.arm(options.write_timeout_ms);
-            if (ex.resp_head) |p| try w.writeAll(p[0..ex.resp_head_len]);
-            if (ex.resp_body) |p| try w.writeAll(p[0..@intCast(ex.resp_body_len)]);
+            if (ex.resp.head) |p| try w.writeAll(p[0..ex.resp.head_len]);
+            if (ex.resp.body) |p| try w.writeAll(p[0..@intCast(ex.resp.body_len)]);
             try w.flush();
             conn.disarm();
             link.setWriteTimeout(inactivity(options.write_timeout_ms));
@@ -1169,7 +1152,7 @@ fn serveRequests(c: *Connection) !void {
         // Dart did not finish reading.
         const body_unread = stopPump(ioOf(ex), &pump);
 
-        if (!keep_alive or ex.close_after) {
+        if (!keep_alive or ex.resp.close_after) {
             // The client may still be sending the body (RFC 9112 9.6).
             if (body_unread) lingeringClose(link);
             return;
@@ -1319,11 +1302,11 @@ fn pumpResponseBody(ex: *Exchange, w: *std.Io.Writer) bool {
             defer if (chunk.ptr) |p| dart_bytes.free(p[0..chunk.len]);
             if (chunk.last) {
                 if (!chunk.ok or ex.view.write_failed != 0) return false;
-                if (ex.resp_chunked) w.writeAll("0\r\n\r\n") catch return false;
+                if (ex.resp.chunked) w.writeAll("0\r\n\r\n") catch return false;
                 w.flush() catch return false;
                 return true;
             }
-            if (writeOutbound(ex, w, chunk, ex.resp_chunked)) postExchangeEvent(ex);
+            if (writeOutbound(ex, w, chunk, ex.resp.chunked)) postExchangeEvent(ex);
         }
         _ = ex.signals.waitFor(ioOf(ex), Signals.out_ready) catch return false;
         ex.signals.clear(Signals.out_ready);
@@ -1487,8 +1470,8 @@ fn wsReader(link: *Link, ex: *Exchange) error{Parked}!void {
 fn wsRead(link: *Link, ex: *Exchange) error{Parked}!void {
     const rd = link.reader;
     const message = &ex.ws_message;
-    const max: u64 = ex.ws_max_message;
-    const terms = ex.ws_deflate;
+    const max: u64 = ex.resp.ws_max_message;
+    const terms = ex.resp.ws_terms;
     // The inflater carries the peer's context from message to message,
     // so it outlives a task that ends while the connection is parked.
     if (terms.enabled and ex.ws_inflater == null) {
@@ -1649,7 +1632,7 @@ fn pushWsInboundCopy(ex: *Exchange, kind: WsKind, payload: []const u8) void {
 /// the next frame starts another.
 fn wsWriter(w: *std.Io.Writer, ex: *Exchange) void {
     const gpa = std.heap.c_allocator;
-    const terms = ex.ws_deflate;
+    const terms = ex.resp.ws_terms;
     var deflater: ?Deflater = if (terms.enabled) .{ .strm = undefined } else null;
     if (deflater) |*d| d.init(terms) catch return writeFailed(ex);
     defer if (deflater) |*d| d.deinit();
