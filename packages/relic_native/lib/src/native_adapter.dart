@@ -114,7 +114,7 @@ final class NativeTls {
        );
 }
 
-/// Mirrors `BindFailure` in src/relic_native.zig.
+/// Mirrors `BindFailure` in src/abi.zig.
 enum _BindFailure {
   none,
   bind,
@@ -808,7 +808,7 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
 
   Method get method => _methods[_method];
 
-  /// Indexed by `dartMethod` of src/relic_native.zig.
+  /// Indexed by `dartMethod` of src/http.zig.
   static const _methods = [
     Method.get,
     Method.head,

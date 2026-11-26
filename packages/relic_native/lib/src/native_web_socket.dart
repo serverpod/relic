@@ -2,7 +2,7 @@ part of 'native_adapter.dart';
 
 /// The kind of a message taken with relic_ws_read.
 ///
-/// Mirrors `WsKind` in src/relic_native.zig.
+/// Mirrors `WsKind` in src/ws.zig.
 enum _WsKind {
   text,
   binary,

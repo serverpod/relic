@@ -3,7 +3,7 @@ library;
 
 import 'dart:ffi';
 
-/// Mirrors `Options` in src/relic_native.zig.
+/// Mirrors `Options` in src/abi.zig.
 final class Options extends Struct {
   @Uint32()
   external int reactorCapacity;
@@ -25,7 +25,7 @@ final class Options extends Struct {
   external bool v6Only;
 }
 
-/// Mirrors `TlsPem` in src/relic_native.zig.
+/// Mirrors `TlsPem` in src/abi.zig.
 final class TlsPem extends Struct {
   external Pointer<Uint8> certificateChain;
   @Size()
@@ -41,7 +41,7 @@ final class TlsPem extends Struct {
   external int clientAuthoritiesLen;
 }
 
-/// Mirrors `HeaderSlot` in src/relic_native.zig.
+/// Mirrors `HeaderSlot` in src/abi.zig.
 final class HeaderSlot extends Struct {
   @Uint32()
   external int nameOff;
@@ -53,7 +53,7 @@ final class HeaderSlot extends Struct {
   external int valueLen;
 }
 
-/// Mirrors `ExchangeView` in src/relic_native.zig.
+/// Mirrors `ExchangeView` in src/abi.zig.
 ///
 /// Field order and types must match. The layout test checks the sizes.
 final class ExchangeView extends Struct {
@@ -113,7 +113,7 @@ final class ExchangeView extends Struct {
   external int dateOff;
 }
 
-/// Mirrors `Stats` in src/relic_native.zig.
+/// Mirrors `Stats` in src/abi.zig.
 final class Stats extends Struct {
   @Uint32()
   external int active;
@@ -187,7 +187,7 @@ external int reactorSlot(Pointer<Void> reactor);
 
 /// The result of one [reactorTick].
 ///
-/// The bits follow `TickResult` in src/relic_native.zig: the count in the
+/// The bits follow `TickResult` in src/abi.zig: the count in the
 /// low 31 bits, the pending flag in the top bit.
 extension type const TickResult(int _bits) {
   /// The number of exchanges the tick wrote to its output.
