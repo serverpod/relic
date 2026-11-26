@@ -13,13 +13,14 @@ const dart = @import("dart_dl");
 const abi = @import("../abi.zig");
 const http = @import("../http.zig");
 const server = @import("server.zig");
+const conn_mod = @import("conn.zig");
 const Events = @import("../reactor.zig").Events;
 const Date = @import("../reactor.zig").Date;
 const SparePool = @import("../reactor.zig").SparePool;
 const kept_spare_buffers = @import("../reactor.zig").kept_spare_buffers;
 const trim_spare_ms = @import("../reactor.zig").trim_spare_ms;
 pub const nowMs = @import("../reactor.zig").nowMs;
-const Conn = @import("conn.zig").Conn;
+const Conn = conn_mod.Conn;
 
 const ExchangeView = abi.ExchangeView;
 const HeaderSlot = abi.HeaderSlot;
@@ -312,16 +313,19 @@ pub const Reactor = struct {
             self.gpa.destroy(inc);
         }
         // What Dart answered since the last tick goes out first.
-        const now = nowMs();
-        self.applyDirty(now);
+        self.applyDirty(nowMs());
         self.loop.poll(.zero) catch {};
+        const now = nowMs();
         for (self.conns.items) |maybe| {
             const c = maybe orelse continue;
-            c.close();
+            c.takeDown(now);
         }
-        var rounds: u32 = 0;
-        while (self.live != 0 and rounds < 1000) : (rounds += 1) {
+        // A connection Dart took over may write for last_write_wait_ms
+        // before it closes.
+        const until = now + conn_mod.last_write_wait_ms + 1000;
+        while (self.live != 0 and nowMs() < until) {
             self.loop.poll(.fromMilliseconds(1)) catch {};
+            self.expireDeadlines(nowMs());
         }
         // A connection still here had an operation the loop never gave
         // back. Its memory goes with the reactor.

@@ -750,3 +750,150 @@ test "state_machine: a chunked body reaches Dart whole and the next request foll
     respondInline(next, no_content);
     try tickForResponse(r, client, no_content ++ no_content);
 }
+
+/// Ticks and takes the chunks of a hijacked connection until `into` is
+/// full, for up to three seconds. Returns what it took.
+fn readRaw(r: *Reactor, v: *ExchangeView, into: []u8) ![]const u8 {
+    var out: [4]*ExchangeView = undefined;
+    var got: usize = 0;
+    const until = deadlineIn(3000);
+    while (got < into.len and nowMs() < until) {
+        var data: ?[*]u8 = null;
+        var len: usize = 0;
+        var status: u8 = 0;
+        while (m.api.relic_read_chunk(v, &data, &len, &status) == 1) {
+            if (data) |p| {
+                defer m.api.relic_free(p, len);
+                if (got + len > into.len) return error.TooMuch;
+                @memcpy(into[got..][0..len], p[0..len]);
+                got += len;
+            }
+            if (status != 0) return error.Ended;
+        }
+        if (got == into.len) break;
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        sleepMs(1);
+    }
+    return into[0..got];
+}
+
+/// Ticks until a hijacked connection's stream ends, for up to three
+/// seconds. Returns the status of its last chunk.
+fn readRawEnd(r: *Reactor, v: *ExchangeView) !u8 {
+    var out: [4]*ExchangeView = undefined;
+    const until = deadlineIn(3000);
+    while (nowMs() < until) {
+        var data: ?[*]u8 = null;
+        var len: usize = 0;
+        var status: u8 = 0;
+        while (m.api.relic_read_chunk(v, &data, &len, &status) == 1) {
+            if (data) |p| m.api.relic_free(p, len);
+            if (status != 0) return status;
+        }
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        sleepMs(1);
+    }
+    return error.NoEnd;
+}
+
+/// Ticks until the reactor posts the last event of `v`, for up to three
+/// seconds. The view is dead once it has.
+fn tickForLastEvent(r: *Reactor, v: *ExchangeView) !void {
+    var out: [4]*ExchangeView = undefined;
+    var events: [16]usize = undefined;
+    const until = deadlineIn(3000);
+    while (nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        const n = m.api.relic_reactor_events(r, &events, events.len);
+        for (events[0..n]) |event| {
+            if (event == @intFromPtr(v) | 1) return;
+        }
+        sleepMs(1);
+    }
+    return error.NoLastEvent;
+}
+
+/// Hands `bytes` to Dart's side of a hijacked connection.
+fn writeRaw(v: *ExchangeView, bytes: []const u8) !void {
+    const buf = m.api.relic_alloc(bytes.len).?;
+    @memcpy(buf[0..bytes.len], bytes);
+    try std.testing.expect(m.api.relic_write_chunk(v, buf, bytes.len));
+}
+
+/// Reads until `buf` is full or nothing more arrives for a while, for a
+/// reactor that is destroyed. Returns what it read.
+fn readAfterDestroy(client: TestClient, buf: []u8) ![]u8 {
+    var total: usize = 0;
+    const until = deadlineIn(2000);
+    while (total < buf.len and nowMs() < until) {
+        total += try client.readSome(buf[total..]);
+        sleepMs(1);
+    }
+    return buf[0..total];
+}
+
+test "state_machine: a hijacked connection carries bytes both ways and ends once Dart closes its sink" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    // The channel starts right behind the request.
+    try client.writeAll("GET /raw HTTP/1.1\r\nHost: t\r\n\r\nping");
+    const v = try tickForExchange(r);
+    m.api.relic_hijack(v);
+    var into: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("ping", try readRaw(r, v, &into));
+    try client.writeAll("again");
+    var more: [5]u8 = undefined;
+    try std.testing.expectEqualStrings("again", try readRaw(r, v, &more));
+
+    try writeRaw(v, "pong");
+    m.api.relic_finish_stream(v, true);
+    try tickForResponse(r, client, "pong");
+    try tickForLastEvent(r, v);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a hijacked connection hands Dart the peer's EOF and ends on Dart's abort" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("GET /raw HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    m.api.relic_hijack(v);
+    client.close();
+    try std.testing.expectEqual(1, try readRawEnd(r, v));
+
+    m.api.relic_abort(v);
+    try tickForLastEvent(r, v);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a destroy right after Dart closed a hijacked sink still writes what it queued" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    var destroyed = false;
+    defer if (!destroyed) m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET /raw HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    m.api.relic_hijack(v);
+    var out: [4]*ExchangeView = undefined;
+    _ = m.api.relic_reactor_tick(r, 0, &out, out.len);
+
+    // Two writes and the sink's close, and the destroy before a tick.
+    try writeRaw(v, "hi");
+    try writeRaw(v, "there");
+    m.api.relic_finish_stream(v, true);
+    m.api.relic_reactor_destroy(r);
+    destroyed = true;
+
+    var got: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("hithere", try readAfterDestroy(client, got[0.."hithere".len]));
+}
