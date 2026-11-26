@@ -1,11 +1,72 @@
-//! What a core reads from a server's TLS material on std alone, so it
-//! holds whatever TLS library the core speaks through: the checks the
-//! certificates pass, and the digest that tells two binds apart.
+//! What a core reads from a server's TLS material on std alone, so it holds
+//! whatever TLS library the core speaks through: the chain and key as a
+//! library takes them, the checks the certificates pass, and the digest
+//! that tells two binds apart.
 
 const std = @import("std");
 const abi = @import("abi.zig");
+const pem_key = @import("pem_key.zig");
 
 const Certificate = std.crypto.Certificate;
+
+/// A server's certificate chain and private key as a TLS library takes
+/// them: the chain as given, and the key unencrypted, in a form the
+/// library reads.
+pub const Identity = struct {
+    chain: []const u8,
+    key: []const u8,
+    /// The key pem_key rewrapped, which `key` is, owned. Null when the key
+    /// was given in a form the library reads.
+    normalized: ?[]u8,
+
+    /// Reads `pem`. The error names the half of it that cannot be used:
+    /// error.CertificateChain, error.PrivateKey or error.Password.
+    pub fn read(gpa: std.mem.Allocator, pem: *const abi.TlsPem) !Identity {
+        const chain = pem.certificate_chain[0..pem.certificate_chain_len];
+        const given = pem.private_key[0..pem.private_key_len];
+        const password: ?[]const u8 = if (pem.password) |p| p[0..pem.password_len] else null;
+        const normalized = pem_key.normalize(gpa, given, password) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Password => error.Password,
+            error.Unsupported => error.PrivateKey,
+        };
+        var identity: Identity = .{ .chain = chain, .key = normalized orelse given, .normalized = normalized };
+        errdefer identity.deinit(gpa);
+        // A TLS library sends the chain as given. A certificate that is
+        // unreadable, expired or shares a subject with another is refused
+        // here.
+        var bundle = certificateBundle(gpa, chain) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.CertificateChain,
+        };
+        bundle.deinit(gpa);
+        return identity;
+    }
+
+    /// Wipes and frees the rewrapped key.
+    pub fn deinit(self: *Identity, gpa: std.mem.Allocator) void {
+        if (self.normalized) |plain| {
+            std.crypto.secureZero(u8, plain);
+            gpa.free(plain);
+        }
+        self.normalized = null;
+    }
+};
+
+/// The CA certificates in `pem` a client certificate must chain to, or
+/// null when it names none. error.ClientAuthorities when one is not a CA
+/// certificate or cannot be read.
+pub fn clientAuthorities(gpa: std.mem.Allocator, pem: *const abi.TlsPem) !?Certificate.Bundle {
+    const ptr = pem.client_authorities orelse return null;
+    const authorities = ptr[0..pem.client_authorities_len];
+    var bundle = certificateBundle(gpa, authorities) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.ClientAuthorities,
+    };
+    errdefer bundle.deinit(gpa);
+    if (!allCertificateAuthorities(&bundle)) return error.ClientAuthorities;
+    return bundle;
+}
 
 /// `pem`'s certificates in a std bundle, which drops one that is
 /// unreadable, expired or whose subject another one has. error.Rejected
