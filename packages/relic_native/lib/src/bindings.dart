@@ -215,6 +215,20 @@ external int reactorTick(
   int max,
 );
 
+/// [reactorTick] with no wait, as a leaf call.
+///
+/// A tick that waits in the kernel must not be one, since a leaf call
+/// holds off the safepoints of the isolate group for as long as it runs.
+@Native<
+  Uint32 Function(Pointer<Void>, Uint32, Pointer<Pointer<ExchangeView>>, Uint32)
+>(symbol: 'relic_reactor_tick', isLeaf: true)
+external int reactorTickNow(
+  Pointer<Void> reactor,
+  int waitUs,
+  Pointer<Pointer<ExchangeView>> out,
+  int max,
+);
+
 /// [reactorTick] on a native thread of its own, which has exited when this
 /// returns.
 @Native<
