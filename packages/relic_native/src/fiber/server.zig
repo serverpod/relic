@@ -17,7 +17,7 @@ const freeClientAuth = @import("tls.zig").freeClientAuth;
 const loadCertKeyPair = @import("tls.zig").loadCertKeyPair;
 const loadClientAuth = @import("tls.zig").loadClientAuth;
 const threadIo = @import("reactor.zig").threadIo;
-const tlsDigest = @import("tls.zig").tlsDigest;
+const tlsDigest = @import("../tls_load.zig").tlsDigest;
 
 /// How long an accept waits before the loop looks at the stop flag again.
 /// A stop pokes the acceptor awake (pokeAcceptor), so this only matters

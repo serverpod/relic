@@ -1,6 +1,5 @@
 //! What the fiber core loads from a TLS PEM for ztls: the certificate
-//! chain and key, the client authorities, and the digest that tells two
-//! binds of one group apart.
+//! chain and key, and the client authorities.
 
 const std = @import("std");
 const tls = @import("ztls");
@@ -74,23 +73,4 @@ pub fn loadClientAuth(gpa: std.mem.Allocator, pem: *const TlsPem) !?*tls.TrustSt
 pub fn freeClientAuth(gpa: std.mem.Allocator, store: *tls.TrustStore) void {
     store.deinit();
     gpa.destroy(store);
-}
-
-/// SHA-256 over `pem`, its fields length-prefixed, or null without one.
-pub fn tlsDigest(pem: ?*const TlsPem) ?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    const p = pem orelse return null;
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    const parts = [_][]const u8{
-        p.certificate_chain[0..p.certificate_chain_len],
-        p.private_key[0..p.private_key_len],
-        if (p.password) |w| w[0..p.password_len] else "",
-        if (p.client_authorities) |a| a[0..p.client_authorities_len] else "",
-    };
-    for (parts) |part| {
-        const len: u64 = part.len;
-        h.update(std.mem.asBytes(&len));
-        h.update(part);
-    }
-    h.update(&.{ @intFromBool(p.password != null), @intFromBool(p.client_authorities != null) });
-    return h.finalResult();
 }

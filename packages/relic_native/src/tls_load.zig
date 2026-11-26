@@ -1,8 +1,9 @@
-//! The checks a server's TLS material passes before the core takes it,
-//! on std's certificate parser alone, so they hold whatever TLS library
-//! the core speaks through.
+//! What a core reads from a server's TLS material on std alone, so it
+//! holds whatever TLS library the core speaks through: the checks the
+//! certificates pass, and the digest that tells two binds apart.
 
 const std = @import("std");
+const abi = @import("abi.zig");
 
 const Certificate = std.crypto.Certificate;
 
@@ -85,4 +86,23 @@ pub fn isCertificateAuthority(cert: Certificate) bool {
         return ca.identifier.tag == .boolean and ca.slice.end > ca.slice.start and bytes[ca.slice.start] != 0;
     }
     return false;
+}
+
+/// SHA-256 over `pem`, its fields length-prefixed, or null without one.
+pub fn tlsDigest(pem: ?*const abi.TlsPem) ?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
+    const p = pem orelse return null;
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const parts = [_][]const u8{
+        p.certificate_chain[0..p.certificate_chain_len],
+        p.private_key[0..p.private_key_len],
+        if (p.password) |w| w[0..p.password_len] else "",
+        if (p.client_authorities) |a| a[0..p.client_authorities_len] else "",
+    };
+    for (parts) |part| {
+        const len: u64 = part.len;
+        h.update(std.mem.asBytes(&len));
+        h.update(part);
+    }
+    h.update(&.{ @intFromBool(p.password != null), @intFromBool(p.client_authorities != null) });
+    return h.finalResult();
 }
