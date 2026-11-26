@@ -54,7 +54,7 @@ Future<void> main(List<String> args) async {
       output.dependencies.addAll([
         packageRoot.resolve('build.zig'),
         packageRoot.resolve('build.zig.zon'),
-        packageRoot.resolve('src/relic_native.zig'),
+        packageRoot.resolve('src/fiber.zig'),
         packageRoot.resolve('src/dart-dl/dart_api_dl.c'),
         ..._pathDependencySources(packageRoot),
       ]);

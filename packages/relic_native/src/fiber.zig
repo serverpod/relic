@@ -1,7 +1,7 @@
-//! relic_native: zio + std.http.Server driven from the Dart isolate's own
-//! thread. One reactor per isolate, ticked by Dart, and one acceptor
-//! thread per server group, handing connections to the least-loaded
-//! reactor.
+//! relic_native's fiber core: every connection a coroutine on zio's std.Io
+//! runtime, driven from the Dart isolate's own thread. One reactor per
+//! isolate, ticked by Dart, and one acceptor thread per server group,
+//! handing connections to the least-loaded reactor.
 //!
 //! Flow per request, all of it on the isolate thread except the accept:
 //!   acceptor thread: accept -> push the socket to a reactor -> poke its
