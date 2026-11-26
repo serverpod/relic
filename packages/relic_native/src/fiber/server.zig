@@ -16,7 +16,7 @@ const freeCertKeyPair = @import("tls.zig").freeCertKeyPair;
 const freeClientAuth = @import("tls.zig").freeClientAuth;
 const loadCertKeyPair = @import("tls.zig").loadCertKeyPair;
 const loadClientAuth = @import("tls.zig").loadClientAuth;
-const threadIo = @import("reactor.zig").threadIo;
+const threadIo = @import("../reactor.zig").threadIo;
 const tlsDigest = @import("../tls_load.zig").tlsDigest;
 
 /// How long an accept waits before the loop looks at the stop flag again.
@@ -136,7 +136,7 @@ pub const Server = struct {
         // clears, and a loop with nothing in flight returns from poll
         // before that, so a wake posted to an idle loop can be the last
         // one that reaches the kernel.
-        r.pokeWaiter();
+        r.waiter.poke();
         return true;
     }
 

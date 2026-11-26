@@ -69,15 +69,14 @@ const default_gpa = @import("fiber/server.zig").default_gpa;
 const destroyServer = @import("fiber/server.zig").destroyServer;
 const endTakenOver = @import("fiber/conn.zig").endTakenOver;
 const ioOf = @import("fiber/conn.zig").ioOf;
-const nowMs = @import("fiber/reactor.zig").nowMs;
+const nowMs = @import("reactor.zig").nowMs;
 const registry = &@import("fiber/server.zig").registry;
 const registry_lock = &@import("fiber/server.zig").registry_lock;
 const stopAcceptor = @import("fiber/server.zig").stopAcceptor;
-const threadIo = @import("fiber/reactor.zig").threadIo;
+const threadIo = @import("reactor.zig").threadIo;
 const tickWithSignalStack = @import("fiber/reactor.zig").tickWithSignalStack;
 const tlsDigest = @import("tls_load.zig").tlsDigest;
 const unbindThread = @import("fiber/reactor.zig").unbindThread;
-const waiterThread = @import("fiber/reactor.zig").waiterThread;
 const wantWriter = @import("fiber/conn.zig").wantWriter;
 
 test {
@@ -164,20 +163,11 @@ fn createReactor(srv: *Server, port: dart.Dart_Port_DL) !*Reactor {
     errdefer gpa.destroy(r);
     const rt = try zio.Runtime.init(gpa, srv.runtimeOptions());
     errdefer rt.deinit();
-    r.* = .{ .gpa = gpa, .buffers_gpa = srv.buffers_gpa, .server = srv, .slot = no_slot, .port = port, .rt = rt };
+    r.* = .{ .gpa = gpa, .buffers_gpa = srv.buffers_gpa, .server = srv, .slot = no_slot, .rt = rt };
     r.incoming.init();
     r.resumes.init();
-    if (!r.poke.init()) return error.PokeFailed;
-    errdefer r.poke.deinit();
-    r.host_handle = rt.main_executor.loop.hostHandle();
-    r.waiter = try std.Thread.spawn(.{}, waiterThread, .{r});
-    errdefer {
-        r.waiter_stop.store(true, .release);
-        r.waiter_arm.set(threadIo());
-        r.waiter.join();
-    }
-    // A wake before the waiter adopted the loop would go to this thread.
-    r.waiter_adopted.waitUncancelable(threadIo());
+    try r.waiter.start(&rt.main_executor.loop, port);
+    errdefer r.waiter.stop();
 
     srv.attach_lock.lockUncancelable(threadIo());
     defer srv.attach_lock.unlock(threadIo());
@@ -242,11 +232,7 @@ pub export fn relic_reactor_destroy(r: *Reactor) void {
     }
     r.stop = true;
     r.destroying = true;
-    r.waiter_stop.store(true, .release);
-    r.waiter_arm.set(threadIo());
-    r.pokeWaiter();
-    r.waiter.join();
-    r.poke.deinit();
+    r.waiter.stop();
     // The loop runs on this thread from here. A wake from another loop
     // of the group reaches the thread it was given, which has just ended.
     r.rt.main_executor.loop.adoptWakeThread();
@@ -312,7 +298,7 @@ pub export fn relic_reactor_tick(r: *Reactor, wait_us: u32, out: [*]*ExchangeVie
     // it, so what they spawn runs in this tick.
     bindThread(executor);
     defer unbindThread(executor);
-    r.refreshDate();
+    r.date.refresh(nowMs());
     r.drainIncoming();
     r.drainResumes();
     r.drainWritersWanted();
@@ -350,29 +336,7 @@ fn tickInto(r: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32, result: 
 /// the same tick, and Dart reads the view on a plain event. Once Dart has
 /// seen the last one, it no longer knows the address.
 pub export fn relic_reactor_events(r: *Reactor, out: [*]usize, max: u32) u32 {
-    if (r.events_taken == 0) lastEventsFirst(r.events.items);
-    var n: u32 = 0;
-    while (n < max and r.events_taken < r.events.items.len) : (n += 1) {
-        out[n] = r.events.items[r.events_taken];
-        r.events_taken += 1;
-    }
-    if (r.events_taken == r.events.items.len) {
-        r.events.clearRetainingCapacity();
-        r.events_taken = 0;
-    }
-    return n;
-}
-
-/// Moves the tagged addresses to the front. The order among the plain
-/// ones does not matter, since each only tells Dart to look at its view.
-fn lastEventsFirst(events: []usize) void {
-    var front: usize = 0;
-    for (events, 0..) |event, i| {
-        if (event & 1 == 0) continue;
-        events[i] = events[front];
-        events[front] = event;
-        front += 1;
-    }
+    return r.events.take(out, max);
 }
 
 /// Arms the waiter, which posts one message to the isolate's port once
@@ -384,19 +348,7 @@ pub export fn relic_reactor_wait(r: *Reactor) void {
     if (loop.nextTimerDeadline()) |d| {
         until = nowMs() + @as(i64, @intCast(d.toMilliseconds())) + 1;
     }
-    if (r.waiter_armed.load(.acquire)) {
-        // Already waiting. The tick that led here cleared the announced
-        // wait, so a wake since would skip the waiter. Announce it again,
-        // or poke the waiter when such a wake is pending.
-        if (!loop.prepareHostWait()) r.pokeWaiter();
-        // A deadline earlier than the one it waits with reaches it through
-        // the pipe. The spurious message that follows costs one tick.
-        if (until < r.waiter_until.load(.acquire)) r.pokeWaiter();
-        return;
-    }
-    r.waiter_until.store(until, .release);
-    r.waiter_armed.store(true, .release);
-    r.waiter_arm.set(threadIo());
+    r.waiter.arm(until);
 }
 
 /// The reactor's slot in its server, which `Stats.first_attached` refers to.
