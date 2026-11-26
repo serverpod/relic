@@ -600,6 +600,110 @@ pub const Chunked = struct {
     }
 };
 
+/// A chunked body (RFC 9112 7.1) decoded as its bytes arrive, for a
+/// reader that holds them in a buffer of its own. The chunk-size lines read
+/// as std.http.ChunkParser reads them, a chunk's data ends in CR LF, and the
+/// trailer is checked as HeadScan checks a head.
+pub const ChunkedDecoder = struct {
+    state: State = .size,
+    size: std.http.ChunkParser = .init,
+    /// Data bytes left in the current chunk.
+    left: u64 = 0,
+    trailer: HeadScan = .{ .lines = &.{}, .leading = 0 },
+
+    pub const State = enum { size, data, crlf, trailer, done };
+
+    pub const Step = struct {
+        /// Bytes from the start of the input the step took.
+        consumed: usize,
+        /// How many of those, from the start, are body data.
+        data: usize = 0,
+    };
+
+    /// Takes what it can from the start of `input`, which starts where the
+    /// last step stopped. A step that takes nothing needs more input, and
+    /// the next one gets the same bytes and more. `lines` holds the
+    /// trailer's lines while it is scanned. Invalid for a body that breaks
+    /// the framing.
+    pub fn step(d: *ChunkedDecoder, input: []const u8, lines: []Line) error{Invalid}!Step {
+        switch (d.state) {
+            .done => return .{ .consumed = 0 },
+            .data => {
+                const n: usize = @intCast(@min(d.left, input.len));
+                d.left -= n;
+                if (d.left == 0) d.state = .crlf;
+                return .{ .consumed = n, .data = n };
+            },
+            .crlf => {
+                if (input.len == 0) return .{ .consumed = 0 };
+                if (input[0] != '\r') return error.Invalid;
+                if (input.len == 1) return .{ .consumed = 0 };
+                if (input[1] != '\n') return error.Invalid;
+                d.state = .size;
+                d.size = .init;
+                return .{ .consumed = 2 };
+            },
+            .size => {
+                const n = d.size.feed(input);
+                switch (d.size.state) {
+                    .invalid => return error.Invalid,
+                    .data => {
+                        if (d.size.chunk_len == 0) {
+                            d.state = .trailer;
+                            d.trailer = .{ .lines = lines, .leading = 0 };
+                        } else {
+                            d.state = .data;
+                            d.left = d.size.chunk_len;
+                        }
+                    },
+                    else => {},
+                }
+                return .{ .consumed = n };
+            },
+            .trailer => {
+                const len = (d.trailer.feed(input) catch return error.Invalid) orelse return .{ .consumed = 0 };
+                d.state = .done;
+                return .{ .consumed = len };
+            },
+        }
+    }
+};
+
+test "body: the chunked decoder fed a byte at a time reads as it does fed at once" {
+    const body = "5;a=b\r\nhello\r\n7\r\n, world\r\n0\r\nX-T: 1\r\n\r\nGET /";
+    var lines: [8]Line = undefined;
+    for ([_]usize{ 1, 3, body.len }) |piece| {
+        var d: ChunkedDecoder = .{};
+        var data: [32]u8 = undefined;
+        var got: usize = 0;
+        var pos: usize = 0;
+        var end: usize = 0;
+        while (d.state != .done) {
+            end = @min(body.len, end + piece);
+            while (true) {
+                const s = try d.step(body[pos..end], &lines);
+                @memcpy(data[got..][0..s.data], body[pos..][0..s.data]);
+                got += s.data;
+                pos += s.consumed;
+                if (s.consumed == 0 or d.state == .done) break;
+            }
+        }
+        try std.testing.expectEqualStrings("hello, world", data[0..got]);
+        try std.testing.expectEqualStrings("GET /", body[pos..]);
+    }
+}
+
+test "body: the chunked decoder refuses data that does not end in CR LF, and a bad trailer" {
+    var lines: [8]Line = undefined;
+    var d: ChunkedDecoder = .{};
+    _ = try d.step("2\r\n", &lines);
+    _ = try d.step("ab", &lines);
+    try std.testing.expectError(error.Invalid, d.step("x\r\n", &lines));
+    var t: ChunkedDecoder = .{};
+    _ = try t.step("0\r\n", &lines);
+    try std.testing.expectError(error.Invalid, t.step("X: a\nb\r\n\r\n", &lines));
+}
+
 /// Writes `secs` since the epoch as an IMF-fixdate, `Sun, 06 Nov 1994
 /// 08:49:37 GMT`.
 pub fn formatHttpDate(secs: i64, out: *[http_date_len]u8) void {
