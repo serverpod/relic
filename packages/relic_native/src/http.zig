@@ -12,6 +12,17 @@ const http_date_len = abi.http_date_len;
 pub const max_head = 16 * 1024;
 pub const max_headers = 128;
 
+/// Bytes per inbound chunk of a streamed request body.
+pub const in_chunk_size = 64 * 1024;
+/// Chunks of a streamed request body read ahead of Dart.
+pub const in_credit = 4;
+/// A body Dart left unread is drained up to this many bytes to keep the
+/// connection, and the connection closes beyond that.
+pub const max_discard = 4 << 20;
+/// The largest inline body buffer a connection keeps for its next
+/// request. A larger one is freed when its request is done.
+pub const body_store_keep = 64 * 1024;
+
 pub fn off(base: []const u8, s: []const u8) u32 {
     return @intCast(@intFromPtr(s.ptr) - @intFromPtr(base.ptr));
 }

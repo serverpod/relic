@@ -444,10 +444,6 @@ pub const Buffers = struct {
 /// How many spare buffers a reactor keeps through a quiet time.
 pub const kept_spare_buffers = 16;
 
-/// The largest inline body buffer a connection keeps for its next
-/// request. A larger one is freed when its request is done.
-pub const body_store_keep = 64 * 1024;
-
 /// The largest response body written under the sweeper's deadline. The
 /// write timeout is an inactivity limit. One deadline for the whole
 /// response stands in for it only while a live peer takes the response

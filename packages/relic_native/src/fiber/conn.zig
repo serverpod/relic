@@ -17,6 +17,10 @@ const Line = http.Line;
 const HeadScan = http.HeadScan;
 const receiveHead = http.receiveHead;
 const BodyReader = http.BodyReader;
+const in_chunk_size = http.in_chunk_size;
+const in_credit = http.in_credit;
+const max_discard = http.max_discard;
+const body_store_keep = http.body_store_keep;
 const ws_control_max = ws.ws_control_max;
 const WsOpcode = ws.WsOpcode;
 const WsKind = ws.WsKind;
@@ -34,7 +38,6 @@ const Fifo = @import("reactor.zig").Fifo;
 const Node = @import("../mpsc.zig").Node;
 const Reactor = @import("reactor.zig").Reactor;
 const Task = @import("reactor.zig").Task;
-const body_store_keep = @import("reactor.zig").body_store_keep;
 const dart_bytes = @import("server.zig").dart_bytes;
 const millis = @import("reactor.zig").millis;
 const nowMs = @import("reactor.zig").nowMs;
@@ -42,13 +45,6 @@ const stampDate = @import("reactor.zig").stampDate;
 const swept_write_max = @import("reactor.zig").swept_write_max;
 const threadIo = @import("reactor.zig").threadIo;
 
-/// Bytes per inbound chunk of a streamed request body.
-const in_chunk_size = 64 * 1024;
-/// Chunks the task reads ahead of Dart on a streamed request body.
-const in_credit = 4;
-/// The task drains an unread body up to this many bytes to keep the
-/// connection, and closes it beyond that.
-pub const max_discard = 4 << 20;
 /// How long a close frame this side sent waits for the peer's answer
 /// before the connection ends anyway.
 const ws_close_wait_ms = 2000;
