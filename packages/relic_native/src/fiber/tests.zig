@@ -14,6 +14,7 @@ const TlsPem = abi.TlsPem;
 const BindFailure = abi.BindFailure;
 const ExchangeView = abi.ExchangeView;
 const max_head = http.max_head;
+const max_discard = http.max_discard;
 const WsKind = ws.WsKind;
 
 const Buffers = @import("reactor.zig").Buffers;
@@ -26,7 +27,6 @@ const Server = @import("server.zig").Server;
 const accept_shortages = &@import("server.zig").accept_shortages;
 const kept_spare_buffers = @import("reactor.zig").kept_spare_buffers;
 const libc = @import("reactor.zig").libc;
-const max_discard = @import("conn.zig").max_discard;
 const relic_abort = @import("../fiber.zig").relic_abort;
 const relic_alloc = @import("../fiber.zig").relic_alloc;
 const relic_finish_stream = @import("../fiber.zig").relic_finish_stream;

@@ -931,7 +931,7 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
     final view = _stage == _Stage.webSocket ? null : _view;
     if (view == null) {
       // Answered before the body was read. The native side drains the
-      // rest or closes the connection (max_discard in fiber.zig).
+      // rest or closes the connection (max_discard in src/http.zig).
       unawaited(controller.close());
       return;
     }
