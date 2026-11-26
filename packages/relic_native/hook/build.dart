@@ -54,8 +54,7 @@ Future<void> main(List<String> args) async {
       output.dependencies.addAll([
         packageRoot.resolve('build.zig'),
         packageRoot.resolve('build.zig.zon'),
-        packageRoot.resolve('src/fiber.zig'),
-        packageRoot.resolve('src/dart-dl/dart_api_dl.c'),
+        ..._sources(packageRoot),
         ..._pathDependencySources(packageRoot),
       ]);
     }
@@ -69,6 +68,15 @@ Future<void> main(List<String> args) async {
       ),
     );
   });
+}
+
+/// Every file under `src/`, the Zig sources and the vendored Dart DL API,
+/// so an edit to any of them rebuilds the library.
+Iterable<Uri> _sources(Uri packageRoot) sync* {
+  final dir = Directory.fromUri(packageRoot.resolve('src/'));
+  for (final entry in dir.listSync(recursive: true)) {
+    if (entry is File) yield entry.uri;
+  }
 }
 
 /// The Zig sources of every `.path` dependency in build.zig.zon, so an
