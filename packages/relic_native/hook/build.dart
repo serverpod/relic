@@ -9,7 +9,9 @@ import 'package:relic_native/src/native_target.dart';
 ///
 /// A published package carries a prebuilt library per target under
 /// `binary/`, so consumers need no toolchain. A source checkout has no
-/// `binary/` and compiles with zig instead.
+/// `binary/` and compiles with zig instead, and so does a package whose
+/// `core` user-define is set, since the prebuilt libraries have the
+/// default.
 ///
 /// A target the package does not support gets no asset and no error, so
 /// `dart test` in the workspace stays green on such a host. The Dart side
@@ -27,8 +29,9 @@ Future<void> main(List<String> args) async {
       packageRoot.resolve('binary/${target.directory}/${target.libraryName}'),
     );
 
+    final core = _core(input);
     final File library;
-    if (prebuilt.existsSync()) {
+    if (prebuilt.existsSync() && core == null) {
       library = prebuilt;
       output.dependencies.add(prebuilt.uri);
     } else {
@@ -37,6 +40,7 @@ Future<void> main(List<String> args) async {
           packageRoot: packageRoot,
           outputDirectory: input.outputDirectory,
           cacheDirectory: input.outputDirectoryShared.resolve('zig-cache/'),
+          core: core,
         );
       } on StateError catch (e, st) {
         throw BuildError(
@@ -68,6 +72,26 @@ Future<void> main(List<String> args) async {
       ),
     );
   });
+}
+
+/// The connection core the `core` user-define picks, `fiber` or
+/// `state_machine`, or null for build.zig's default. A set one builds the
+/// library from source, which takes zig:
+///
+/// ```yaml
+/// hooks:
+///   user_defines:
+///     relic_native:
+///       core: fiber
+/// ```
+String? _core(BuildInput input) {
+  final core = input.userDefines['core'];
+  if (core == null) return null;
+  if (core case 'fiber' || 'state_machine') return core as String;
+  throw BuildError(
+    message:
+        'relic_native: user-define core is "$core", not fiber or state_machine.',
+  );
 }
 
 /// Every file under `src/`, the Zig sources and the vendored Dart DL API,
