@@ -897,3 +897,233 @@ test "state_machine: a destroy right after Dart closed a hijacked sink still wri
     var got: [16]u8 = undefined;
     try std.testing.expectEqualStrings("hithere", try readAfterDestroy(client, got[0.."hithere".len]));
 }
+
+/// A WebSocket handshake, with the sample key of RFC 6455 1.3.
+const upgrade_request = "GET / HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+/// The 101 a test hands over for Dart.
+const switching_head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+
+/// Makes the exchange a WebSocket, as Dart does, with `switching_head`
+/// and permessage-deflate when `deflate`.
+fn upgradeTo(v: *ExchangeView, deflate: bool) void {
+    const head = m.api.relic_alloc(switching_head.len).?;
+    @memcpy(head[0..switching_head.len], switching_head);
+    m.api.relic_ws_upgrade(v, head, switching_head.len, 1 << 16, @intFromBool(deflate), 15, 15, 6, 0);
+}
+
+/// Connects, upgrades, and ticks until the client has the 101.
+fn openWebSocket(r: *Reactor, srv: *Server, deflate: bool) !struct { client: TestClient, v: *ExchangeView } {
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    errdefer client.close();
+    try client.writeAll(upgrade_request ++ "\r\n");
+    const v = try tickForExchange(r);
+    upgradeTo(v, deflate);
+    try tickForResponse(r, client, switching_head);
+    return .{ .client = client, .v = v };
+}
+
+/// A masked client frame with `payload`, written into `buf`.
+fn clientFrame(buf: []u8, opcode: u8, payload: []const u8, fin: bool) []const u8 {
+    const mask = [4]u8{ 0x37, 0xfa, 0x21, 0x3d };
+    std.debug.assert(payload.len < 126);
+    buf[0] = @as(u8, if (fin) 0x80 else 0) | opcode;
+    buf[1] = 0x80 | @as(u8, @intCast(payload.len));
+    @memcpy(buf[2..6], &mask);
+    for (payload, 0..) |b, i| buf[6 + i] = b ^ mask[i & 3];
+    return buf[0 .. 6 + payload.len];
+}
+
+/// Writes a masked client frame with `payload`.
+fn sendFrame(client: TestClient, opcode: u8, payload: []const u8, fin: bool) !void {
+    var buf: [6 + 125]u8 = undefined;
+    try client.writeAll(clientFrame(&buf, opcode, payload, fin));
+}
+
+/// Ticks until relic_ws_read gives a message, for up to three seconds,
+/// and copies it into `into`.
+fn tickForMessage(r: *Reactor, v: *ExchangeView, into: []u8) !struct { kind: u8, bytes: []u8 } {
+    var out: [4]*ExchangeView = undefined;
+    const until = deadlineIn(3000);
+    while (nowMs() < until) {
+        var data: ?[*]u8 = null;
+        var len: usize = 0;
+        var kind: u8 = 0;
+        if (m.api.relic_ws_read(v, &data, &len, &kind) == 1) {
+            if (data) |p| {
+                defer m.api.relic_free(p, len);
+                @memcpy(into[0..len], p[0..len]);
+            }
+            return .{ .kind = kind, .bytes = into[0..len] };
+        }
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        sleepMs(1);
+    }
+    return error.NoMessage;
+}
+
+/// Hands Dart's side of a WebSocket a frame with `payload`.
+fn sendFromDart(v: *ExchangeView, opcode: u8, payload: []const u8) !void {
+    const buf = m.api.relic_alloc(payload.len).?;
+    @memcpy(buf[0..payload.len], payload);
+    try std.testing.expect(m.api.relic_ws_send(v, buf, payload.len, opcode));
+}
+
+test "state_machine: a WebSocket hands Dart the peer's message and frames what Dart sends" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    try sendFrame(ws.client, 1, "tick", true);
+    var into: [16]u8 = undefined;
+    const message = try tickForMessage(r, ws.v, &into);
+    try std.testing.expectEqual(1, message.kind);
+    try std.testing.expectEqualStrings("tick", message.bytes);
+    try sendFromDart(ws.v, 1, "tock");
+    try tickForResponse(r, ws.client, &.{ 0x81, 4, 't', 'o', 'c', 'k' });
+
+    // A drop without a close frame.
+    ws.client.close();
+    try std.testing.expectEqual(5, (try tickForMessage(r, ws.v, &into)).kind);
+    try tickForLastEvent(r, ws.v);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a WebSocket answers a ping between the fragments of a message, then hands Dart the message whole" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    try sendFrame(ws.client, 1, "hello ", false);
+    try sendFrame(ws.client, 9, "p", true);
+    try sendFrame(ws.client, 0, "world", true);
+    try tickForResponse(r, ws.client, &.{ 0x8a, 1, 'p' });
+    var into: [16]u8 = undefined;
+    const message = try tickForMessage(r, ws.v, &into);
+    try std.testing.expectEqual(1, message.kind);
+    try std.testing.expectEqualStrings("hello world", message.bytes);
+    m.api.relic_abort(ws.v);
+    try tickForLastEvent(r, ws.v);
+}
+
+test "state_machine: a WebSocket echoes the code of the peer's close, hands Dart the close, and ends" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    try sendFrame(ws.client, 8, &.{ 0x0f, 0xa0, 'b', 'y', 'e' }, true);
+    var into: [16]u8 = undefined;
+    const message = try tickForMessage(r, ws.v, &into);
+    try std.testing.expectEqual(3, message.kind);
+    try std.testing.expectEqualSlices(u8, &.{ 0x0f, 0xa0, 'b', 'y', 'e' }, message.bytes);
+    try tickForResponse(r, ws.client, &.{ 0x88, 2, 0x0f, 0xa0 });
+    try tickForLastEvent(r, ws.v);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: an upgrade drops the rest of a body Dart did not read before the 101" {
+    var options = test_options;
+    options.max_inline_body = 1024;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    const body: [32 << 10]u8 = @splat(0);
+    try client.writeAll(upgrade_request ++ "Content-Length: 32768\r\n\r\n");
+    try client.writeAll(body[0 .. 4 << 10]);
+    const v = try tickForExchange(r);
+    upgradeTo(v, false);
+    var out: [4]*ExchangeView = undefined;
+    _ = m.api.relic_reactor_tick(r, 0, &out, out.len);
+
+    // The rest of the body, then a ping with no payload.
+    try client.writeAll(body[4 << 10 ..]);
+    try sendFrame(client, 9, "", true);
+    try tickForResponse(r, client, switching_head ++ [_]u8{ 0x8a, 0 });
+    m.api.relic_abort(v);
+    try tickForLastEvent(r, v);
+}
+
+test "state_machine: an upgrade whose chunked body has not ended closes without the 101" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll(upgrade_request ++ "Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n");
+    const v = try tickForExchange(r);
+    upgradeTo(v, false);
+    try tickForLastEvent(r, v);
+    try tickUntilNoConnections(r);
+    var got: [switching_head.len]u8 = undefined;
+    try std.testing.expectEqual(0, try client.readSome(&got));
+}
+
+test "state_machine: a WebSocket with nothing to read gives its buffers back and takes them for the next frame" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    const c: *Conn = @fieldParentPtr("view", ws.v);
+    var out: [4]*ExchangeView = undefined;
+    const until = deadlineIn(3000);
+    while (c.buffers != null and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        sleepMs(5);
+    }
+    try std.testing.expect(c.buffers == null);
+
+    try sendFrame(ws.client, 2, "back", true);
+    var into: [16]u8 = undefined;
+    const message = try tickForMessage(r, ws.v, &into);
+    try std.testing.expectEqual(2, message.kind);
+    try std.testing.expectEqualStrings("back", message.bytes);
+    try std.testing.expect(c.buffers != null);
+    m.api.relic_abort(ws.v);
+    try tickForLastEvent(r, ws.v);
+}
+
+test "state_machine: a destroy takes down a deflating WebSocket with a message Dart has not taken" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    var destroyed = false;
+    defer if (!destroyed) m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, true);
+    defer ws.client.close();
+    const c: *Conn = @fieldParentPtr("view", ws.v);
+    try sendFrame(ws.client, 1, "left for Dart", true);
+    var out: [4]*ExchangeView = undefined;
+    const until = deadlineIn(3000);
+    while (c.in_pending == 0 and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(1, c.in_pending);
+
+    // A message that goes out compressed, with RSV1.
+    try sendFromDart(ws.v, 1, "tock tock tock tock tock tock tock tock");
+    var got: [64]u8 = undefined;
+    var total: usize = 0;
+    const read_until = deadlineIn(2000);
+    while (total < 2 and nowMs() < read_until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        total += try ws.client.readSome(got[total..]);
+    }
+    try std.testing.expect(total >= 2);
+    try std.testing.expectEqual(0xc1, got[0]);
+
+    m.api.relic_reactor_destroy(r);
+    destroyed = true;
+}

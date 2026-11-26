@@ -15,7 +15,9 @@
 //!
 //! A connection Dart takes over carries bytes both ways from then on, with
 //! the same queues: what the peer sends goes to Dart in chunks, at most
-//! `in_credit` ahead, and what Dart writes goes out in order. Its end
+//! `in_credit` ahead, and what Dart writes goes out in order. A WebSocket
+//! reads and unmasks the peer's frames out of the read buffer, assembles
+//! its messages and answers its pings, and frames what Dart sends. Its end
 //! stops the read, writes what Dart queued, and posts the last event,
 //! after which Dart never looks at the view again.
 //!
@@ -28,6 +30,7 @@ const std = @import("std");
 const zio = @import("zio");
 const abi = @import("../abi.zig");
 const http = @import("../http.zig");
+const ws = @import("../ws.zig");
 const reactor_mod = @import("reactor.zig");
 
 const ev = zio.ev;
@@ -58,8 +61,17 @@ const max_iov = 16;
 /// queued to go out, in milliseconds.
 pub const last_write_wait_ms = 1000;
 
-/// One piece of a streamed request body for Dart, which takes it with
-/// relic_read_chunk and frees `ptr` with relic_free.
+/// How long a close frame this side sent waits for the peer's, in
+/// milliseconds, before the connection ends anyway.
+const ws_close_wait_ms = 2000;
+
+/// How long the end of a WebSocket waits for Dart to take the messages
+/// still queued for it, the peer's close among them, in milliseconds.
+const ws_drain_wait_ms = 1000;
+
+/// One piece of a streamed request body or of a raw connection's input,
+/// which Dart takes with relic_read_chunk, or a WebSocket message, which
+/// it takes with relic_ws_read. Dart frees `ptr` with relic_free.
 pub const Chunk = struct {
     next: ?*Chunk = null,
     ptr: ?[*]u8,
@@ -67,7 +79,7 @@ pub const Chunk = struct {
     /// The last chunk. `ok` false means the body did not arrive whole.
     last: bool = false,
     ok: bool = true,
-    /// What relic_ws_read reports for it, 0 for a body chunk.
+    /// What a WebSocket message is, a `ws.WsKind`, or 0 for a chunk.
     kind: u8 = 0,
 };
 
@@ -76,13 +88,17 @@ pub const Chunk = struct {
 pub const Seg = struct {
     next: ?*Seg = null,
     parts: [3][]const u8 = .{ &.{}, &.{}, &.{} },
-    /// The size line of a chunk on the wire.
+    /// The size line of a chunk, or the head of a WebSocket frame, on the
+    /// wire.
     small: [20]u8 = undefined,
     /// Bytes from relic_alloc this segment owns, freed once it is written.
     owned: ?[]u8 = null,
     /// Made with the reactor's allocator, and destroyed once written.
     heap: bool = false,
     mark: Mark = .none,
+    /// The opcode of a frame Dart handed over, which is framed as it
+    /// moves to what goes out.
+    ws_opcode: ws.WsOpcode = .continuation,
 
     fn isEmpty(s: *const Seg) bool {
         return s.parts[0].len == 0 and s.parts[1].len == 0 and s.parts[2].len == 0;
@@ -102,7 +118,55 @@ pub const Mark = enum {
     /// What Dart wrote to a raw connection is out, and the connection
     /// ends.
     raw_end,
+    /// The close frame of a WebSocket is out.
+    ws_close,
 };
+
+/// What a WebSocket keeps beyond a plain connection, made with the 101.
+/// zlib holds the address of the streams in it, so it stays where it is.
+const WebSocket = struct {
+    terms: ws.WsDeflate,
+    /// A message over this many bytes closes the connection with 1009.
+    max_message: u64,
+    /// The frame being read once its head is in, the bytes of its
+    /// payload still to come, and those in so far.
+    frame: ?ws.FrameHead = null,
+    frame_left: u64 = 0,
+    frame_got: u64 = 0,
+    /// The payload of a control frame.
+    control: [ws.ws_control_max]u8 = undefined,
+    /// The message being assembled, and its opcode while it is not whole.
+    /// The bytes are of `dart_bytes`, so Dart frees a message with
+    /// relic_free.
+    message: std.ArrayListUnmanaged(u8) = .empty,
+    message_opcode: ?ws.WsOpcode = null,
+    /// The message being assembled is compressed, as its first frame said.
+    message_compressed: bool = false,
+    /// The streams of permessage-deflate once it was agreed, and what they
+    /// inflate and deflate a message into.
+    inflater: ?ws.Inflater = null,
+    deflater: ?ws.Deflater = null,
+    inflated: std.ArrayListUnmanaged(u8) = .empty,
+    deflated: std.ArrayListUnmanaged(u8) = .empty,
+    /// A close frame is queued, and nothing goes out after it.
+    close_queued: bool = false,
+    /// This side's close frame is out.
+    close_written: bool = false,
+
+    fn deinit(s: *WebSocket) void {
+        s.message.deinit(dart_bytes);
+        s.inflated.deinit(dart_bytes);
+        s.deflated.deinit(dart_bytes);
+        if (s.inflater) |*inflater| inflater.deinit();
+        if (s.deflater) |*deflater| deflater.deinit();
+    }
+};
+
+/// `mask` as it applies to the payload from byte `offset` on.
+fn maskFrom(mask: [4]u8, offset: u64) [4]u8 {
+    const k: usize = @intCast(offset & 3);
+    return .{ mask[k], mask[(k + 1) & 3], mask[(k + 2) & 3], mask[(k + 3) & 3] };
+}
 
 pub const Conn = struct {
     /// What Dart sees. Dart's pointer to it names the connection.
@@ -203,6 +267,11 @@ pub const Conn = struct {
     peer_done: bool = false,
     /// The end of a raw connection is queued behind what Dart wrote to it.
     raw_end_queued: bool = false,
+    /// Dart sent a close frame, or this side queued one. No message
+    /// reaches Dart after it, and no ping gets an answer.
+    ws_close_sent: bool = false,
+    /// What the WebSocket keeps, once its 101 is queued.
+    web_socket: ?*WebSocket = null,
 
     /// Listed in the reactor's `ready` or `dirty`.
     in_ready: bool = false,
@@ -243,18 +312,24 @@ pub const Conn = struct {
         /// Reading and dropping what the peer still sends after this side
         /// shut its send side.
         lingering,
+        /// Reading and dropping the rest of a body Dart did not read,
+        /// before the 101 of its WebSocket goes out.
+        upgrading,
         /// Dart took the connection over, and bytes go both ways.
         taken,
         /// A connection Dart took over is ending. Nothing is read, and
         /// what Dart queued goes out, for last_write_wait_ms at most.
         ending,
+        /// A WebSocket that ended waits for Dart to take the messages
+        /// queued for it, for ws_drain_wait_ms at most.
+        draining,
         /// Waiting for what is in flight to come back, then for the close.
         closing,
         /// The socket is closed. The memory waits for Dart to let go.
         closed,
     };
 
-    const Rx = enum { idle, header, body, linger, last_write };
+    const Rx = enum { idle, header, body, linger, ws_close, last_write, drain };
 
     const Cancel = enum {
         none,
@@ -271,6 +346,8 @@ pub const Conn = struct {
         none,
         /// A raw byte channel, after relic_hijack.
         raw,
+        /// A WebSocket, after relic_ws_upgrade.
+        web_socket,
     };
 
     const AfterSend = enum { next_request, close };
@@ -497,7 +574,7 @@ pub const Conn = struct {
                 c.rend = 0;
                 c.postRecv();
             },
-            .discarding, .taken, .ending, .closing, .closed => {},
+            .discarding, .upgrading, .taken, .ending, .draining, .closing, .closed => {},
         }
     }
 
@@ -812,6 +889,10 @@ pub const Conn = struct {
         c.next_pos = c.body_pos;
         if (c.discarding) {
             c.discarding = false;
+            if (c.takeover == .web_socket) {
+                c.openWebSocket();
+                return c.applyTaken(now);
+            }
             return c.afterResponse(now);
         }
         c.pushChunk();
@@ -877,12 +958,7 @@ pub const Conn = struct {
                 c.pushResponseHead(.none);
             },
             .hijack => c.openRaw(),
-            // Not served yet: Dart hears the connection is gone.
-            .upgrade => {
-                c.letGo();
-                c.freeResponse();
-                return c.close();
-            },
+            .upgrade => c.upgrade(now),
         }
         if (c.takeover != .none) return c.applyTaken(now);
         if (c.aborted) {
@@ -959,11 +1035,60 @@ pub const Conn = struct {
         c.stage = .taken;
     }
 
+    /// Makes the connection the WebSocket Dart upgraded it to. A request
+    /// body is no message. One Dart did not read is dropped before the
+    /// 101, and the connection closes without the 101 when it cannot be.
+    fn upgrade(c: *Conn, now: i64) void {
+        c.takeover = .web_socket;
+        c.freeInbound();
+        if (c.pump_failed) return c.close();
+        if (c.pumping) {
+            if (c.body == .length and c.body.length <= max_discard) {
+                c.discarding = true;
+                c.stage = .upgrading;
+                if (!c.recv_busy) c.pumpBody(now);
+                return;
+            }
+            c.pumping = false;
+            c.body = .none;
+            return c.close();
+        }
+        c.openWebSocket();
+    }
+
+    /// Queues the 101 Dart handed over, and makes the frames that follow
+    /// the request the next input.
+    fn openWebSocket(c: *Conn) void {
+        const s = c.reactor.gpa.create(WebSocket) catch return c.close();
+        s.* = .{ .terms = c.resp.ws_terms, .max_message = c.resp.ws_max_message };
+        c.web_socket = s;
+        c.rpos = c.next_pos;
+        c.stage = .taken;
+        if (c.resp.head) |p| {
+            c.resp.head = null;
+            c.seg_head = .{ .parts = .{ p[0..c.resp.head_len], &.{}, &.{} }, .owned = p[0..c.resp.head_cap] };
+            c.pushSeg(&c.seg_head);
+        }
+        if (!s.terms.enabled) return;
+        s.inflater = .{ .strm = undefined };
+        s.inflater.?.init(s.terms) catch {
+            s.inflater = null;
+            return c.wsFail(nowMs(), 1011, "Out of memory");
+        };
+        s.deflater = .{ .strm = undefined };
+        s.deflater.?.init(s.terms) catch {
+            s.deflater = null;
+            return c.wsFail(nowMs(), 1011, "Out of memory");
+        };
+    }
+
     /// Applies what Dart did to a connection it took over: what it wrote
     /// goes out, an abort ends the connection, and the credit Dart gave
     /// back lets the read go on.
     fn applyTaken(c: *Conn, now: i64) void {
         switch (c.stage) {
+            // Dart's frames wait for the 101, which waits for the body.
+            .upgrading => if (c.aborted) c.close(),
             .taken => {
                 if (c.aborted) return c.endTaken(now);
                 c.moveTakenOutput(now);
@@ -980,6 +1105,10 @@ pub const Conn = struct {
                 c.flush(now);
                 c.endIfWritten(now);
             },
+            .draining => {
+                c.dropDartOutput();
+                if (c.aborted or c.in_head == null) c.close();
+            },
             else => c.dropDartOutput(),
         }
     }
@@ -989,6 +1118,7 @@ pub const Conn = struct {
         switch (c.takeover) {
             .none => {},
             .raw => c.moveRawOutput(now),
+            .web_socket => c.moveWsOutput(now),
         }
     }
 
@@ -1019,6 +1149,7 @@ pub const Conn = struct {
         switch (c.takeover) {
             .none => {},
             .raw => c.rawFeed(now),
+            .web_socket => c.wsFeed(now),
         }
     }
 
@@ -1035,6 +1166,241 @@ pub const Conn = struct {
             c.pushInbound(.{ .ptr = data.ptr, .len = n });
         }
         c.takenRecv(now);
+    }
+
+    /// Reads the frames `buffers.read` holds, while Dart has credit at the
+    /// start of each, and receives more once they are read.
+    fn wsFeed(c: *Conn, now: i64) void {
+        const s = c.web_socket.?;
+        while (c.stage == .taken and !c.peer_done) {
+            const buffers = c.buffers orelse return;
+            if (s.frame == null) {
+                if (c.in_pending >= in_credit) return;
+                var rd: std.Io.Reader = .fixed(buffers.read[c.rpos..c.rend]);
+                // The head is not all in.
+                const result = ws.readFrameHead(&rd, s.message_opcode != null, s.max_message, s.terms.enabled) catch
+                    return c.takenRecv(now);
+                c.rpos += @intCast(rd.seek);
+                switch (result) {
+                    .violation => |v| return c.wsFail(now, v.code, v.reason),
+                    .head => |head| if (!c.wsFrameStart(now, s, head)) return,
+                }
+            }
+            const head = s.frame.?;
+            if (s.frame_left > 0) {
+                if (c.rpos == c.rend) return c.takenRecv(now);
+                const n: u32 = @intCast(@min(s.frame_left, c.rend - c.rpos));
+                const into = if (head.opcode.isControl())
+                    s.control[@intCast(s.frame_got)..][0..n]
+                else
+                    s.message.unusedCapacitySlice()[0..n];
+                @memcpy(into, buffers.read[c.rpos..][0..n]);
+                ws.unmask(into, maskFrom(head.mask, s.frame_got));
+                if (!head.opcode.isControl()) s.message.items.len += n;
+                c.rpos += n;
+                s.frame_got += n;
+                s.frame_left -= n;
+                if (s.frame_left > 0) continue;
+            }
+            s.frame = null;
+            c.wsFrameEnd(now, s, head);
+        }
+    }
+
+    /// Takes in the head of a frame, with room in the message for its
+    /// payload. False when the frame ended the read.
+    fn wsFrameStart(c: *Conn, now: i64, s: *WebSocket, head: ws.FrameHead) bool {
+        if (!head.opcode.isControl()) {
+            if (s.message.items.len + head.len > s.max_message) {
+                c.wsFail(now, 1009, "Message too big");
+                return false;
+            }
+            s.message.ensureUnusedCapacity(dart_bytes, @intCast(head.len)) catch {
+                c.wsFail(now, 1011, "Out of memory");
+                return false;
+            };
+            if (s.message_opcode == null) {
+                s.message_opcode = head.opcode;
+                s.message_compressed = head.rsv1;
+            }
+        }
+        s.frame = head;
+        s.frame_left = head.len;
+        s.frame_got = 0;
+        return true;
+    }
+
+    /// Acts on a frame that is in whole: a ping gets its pong, a pong is
+    /// counted, a close ends the read, and the last frame of a message
+    /// hands the message to Dart.
+    fn wsFrameEnd(c: *Conn, now: i64, s: *WebSocket, head: ws.FrameHead) void {
+        const len: usize = @intCast(head.len);
+        switch (head.opcode) {
+            .ping => if (!c.ws_close_sent) c.queueControl(now, .pong, s.control[0..len]),
+            .pong => c.view.ws_pongs +%= 1,
+            .close => c.wsPeerClose(now, s.control[0..len]),
+            else => if (head.fin) c.wsMessage(now, s),
+        }
+    }
+
+    /// The last frame of a message is in. Dart gets the message, inflated
+    /// when it came compressed and checked when it is text, unless this
+    /// side's close went first.
+    fn wsMessage(c: *Conn, now: i64, s: *WebSocket) void {
+        const opcode = s.message_opcode.?;
+        s.message_opcode = null;
+        var whole = &s.message;
+        if (s.message_compressed) {
+            s.message.appendSlice(dart_bytes, &ws.deflate_tail) catch return c.wsFail(now, 1011, "Out of memory");
+            s.inflater.?.decompress(dart_bytes, s.message.items, &s.inflated, s.max_message) catch |err| return switch (err) {
+                error.TooBig => c.wsFail(now, 1009, "Message too big"),
+                error.Corrupt => c.wsFail(now, 1007, "Invalid compressed data"),
+                error.OutOfMemory => c.wsFail(now, 1011, "Out of memory"),
+            };
+            if (s.terms.client_no_context_takeover) s.inflater.?.reset();
+            s.message.clearRetainingCapacity();
+            whole = &s.inflated;
+        }
+        if (opcode == .text and !std.unicode.utf8ValidateSlice(whole.items)) return c.wsFail(now, 1007, "Text is not valid UTF-8");
+        if (c.ws_close_sent) return whole.clearRetainingCapacity();
+        const kind: ws.WsKind = if (opcode == .text) .text else .binary;
+        if (whole.items.len == 0) return c.pushMessage(kind, null, 0);
+        const owned = whole.toOwnedSlice(dart_bytes) catch return c.wsFail(now, 1011, "Out of memory");
+        c.pushMessage(kind, owned.ptr, owned.len);
+    }
+
+    /// The peer's close frame. A code is two bytes and one the peer may
+    /// send, and a reason is UTF-8. The peer gets its code back and Dart
+    /// gets the code and the reason, unless this side's close went first.
+    fn wsPeerClose(c: *Conn, now: i64, payload: []const u8) void {
+        if (payload.len == 1) return c.wsFail(now, 1002, "A close code is two bytes");
+        if (payload.len >= 2) {
+            const code = std.mem.readInt(u16, payload[0..2], .big);
+            if (!ws.isValidCloseCode(code)) {
+                var buf: [32]u8 = undefined;
+                const reason: []const u8 = std.fmt.bufPrint(&buf, "Close code {d}", .{code}) catch "Close code";
+                return c.wsFail(now, 1002, reason);
+            }
+            if (!std.unicode.utf8ValidateSlice(payload[2..])) return c.wsFail(now, 1007, "Close reason is not valid UTF-8");
+        }
+        if (!c.ws_close_sent) {
+            c.ws_close_sent = true;
+            c.queueControl(now, .close, payload[0..@min(payload.len, 2)]);
+            c.pushMessageCopy(.close, payload);
+        }
+        c.wsPeerDone(now);
+    }
+
+    /// Answers a frame the peer should not have sent with a close frame
+    /// carrying `code`, tells Dart, and stops reading. It does not wait
+    /// for the peer's answer.
+    fn wsFail(c: *Conn, now: i64, code: u16, reason: []const u8) void {
+        if (!c.ws_close_sent) {
+            c.ws_close_sent = true;
+            var payload: [ws.ws_control_max]u8 = undefined;
+            std.mem.writeInt(u16, payload[0..2], code, .big);
+            const n = @min(reason.len, ws.ws_control_max - 2);
+            @memcpy(payload[2 .. 2 + n], reason[0..n]);
+            c.queueControl(now, .close, payload[0 .. 2 + n]);
+            c.pushMessageCopy(.failed, payload[0 .. 2 + n]);
+        }
+        c.wsPeerDone(now);
+    }
+
+    /// The peer has nothing more to say, and nothing more is read. The
+    /// connection ends once this side's close is out.
+    fn wsPeerDone(c: *Conn, now: i64) void {
+        c.peer_done = true;
+        c.aux_at = 0;
+        if (c.web_socket.?.close_written) c.endTaken(now);
+    }
+
+    /// This side's close frame is out. The connection ends once the peer
+    /// has nothing more to say, or ws_close_wait_ms from now.
+    fn wsCloseWritten(c: *Conn, now: i64) void {
+        const s = c.web_socket orelse return;
+        s.close_written = true;
+        if (c.stage != .taken) return;
+        if (c.peer_done) return c.endTaken(now);
+        c.rx = .ws_close;
+        c.rx_at = now + ws_close_wait_ms;
+        c.schedule();
+    }
+
+    /// Hands Dart a message it frees with relic_free, or an empty one.
+    fn pushMessage(c: *Conn, kind: ws.WsKind, ptr: ?[*]u8, len: usize) void {
+        c.pushInbound(.{ .ptr = ptr, .len = len, .kind = @backingInt(kind) });
+    }
+
+    fn pushMessageCopy(c: *Conn, kind: ws.WsKind, payload: []const u8) void {
+        if (payload.len == 0) return c.pushMessage(kind, null, 0);
+        const data = dart_bytes.dupe(u8, payload) catch return;
+        c.pushMessage(kind, data.ptr, data.len);
+    }
+
+    /// Frames the messages Dart handed over and moves them to what goes
+    /// out. Nothing goes after a close frame.
+    fn moveWsOutput(c: *Conn, now: i64) void {
+        const s = c.web_socket orelse return;
+        while (c.dart_out_head) |seg| {
+            c.dart_out_head = seg.next;
+            if (c.dart_out_head == null) c.dart_out_tail = null;
+            if (s.close_queued or c.view.write_failed != 0) {
+                c.releaseSeg(seg);
+                continue;
+            }
+            frameDartSeg(s, seg) catch {
+                c.releaseSeg(seg);
+                return c.takenWriteFailed(now);
+            };
+            c.pushSeg(seg);
+        }
+    }
+
+    /// Frames a message Dart handed over in place. The head goes in
+    /// `small`, and a data message at or over the threshold goes out
+    /// compressed. An empty one never does: deflate makes it longer.
+    fn frameDartSeg(s: *WebSocket, seg: *Seg) error{ OutOfMemory, ZlibFailed }!void {
+        const opcode = seg.ws_opcode;
+        var payload: []const u8 = seg.owned orelse &.{};
+        var rsv1 = false;
+        if (s.deflater) |*deflater| {
+            if (!opcode.isControl() and payload.len > 0 and payload.len >= s.terms.threshold) {
+                try deflater.compress(dart_bytes, payload, &s.deflated);
+                if (s.terms.server_no_context_takeover) deflater.reset();
+                const compressed = try s.deflated.toOwnedSlice(dart_bytes);
+                dart_bytes.free(seg.owned.?);
+                seg.owned = compressed;
+                payload = compressed;
+                rsv1 = true;
+            }
+        }
+        seg.parts = .{ ws.frameHead(seg.small[0..10], opcode, payload.len, rsv1), payload, &.{} };
+        if (opcode == .close) {
+            seg.mark = .ws_close;
+            s.close_queued = true;
+        }
+    }
+
+    /// Queues a control frame this side makes, behind the frames Dart
+    /// handed over so far. Nothing goes after a close frame.
+    fn queueControl(c: *Conn, now: i64, opcode: ws.WsOpcode, payload: []const u8) void {
+        const s = c.web_socket.?;
+        c.moveWsOutput(now);
+        if (c.stage != .taken or s.close_queued or c.view.write_failed != 0) return;
+        const seg = c.reactor.gpa.create(Seg) catch return;
+        const bytes = dart_bytes.dupe(u8, payload) catch {
+            c.reactor.gpa.destroy(seg);
+            return;
+        };
+        seg.* = .{ .owned = bytes, .heap = true };
+        seg.parts = .{ ws.frameHead(seg.small[0..10], opcode, payload.len, false), bytes, &.{} };
+        if (opcode == .close) {
+            seg.mark = .ws_close;
+            s.close_queued = true;
+        }
+        c.pushSeg(seg);
+        c.flush(now);
     }
 
     /// Receives more of what the peer of a connection Dart took over
@@ -1074,12 +1440,17 @@ pub const Conn = struct {
     }
 
     /// The peer hung up, `eof`, or a read failed. Nothing more is read.
-    /// Dart gets the end of a raw connection's stream, and the connection
-    /// stays for what Dart still writes.
+    /// A WebSocket ends. Dart gets the end of a raw connection's stream,
+    /// and the connection stays for what Dart still writes.
     fn takenReadEnded(c: *Conn, now: i64, eof: bool) void {
-        _ = now;
         c.peer_done = true;
         c.aux_at = 0;
+        if (c.takeover == .web_socket) {
+            // No close frame came. Dart hears 1006, unless this side's
+            // close was on its way.
+            if (!c.ws_close_sent) c.pushMessage(.dropped, null, 0);
+            return c.endTaken(now);
+        }
         c.pushInbound(.{ .ptr = null, .len = 0, .last = true, .ok = eof });
         if (!c.recv_busy and c.rpos == c.rend) c.giveBuffers();
     }
@@ -1087,14 +1458,17 @@ pub const Conn = struct {
     /// A deadline of a connection Dart took over passed.
     fn takenDeadline(c: *Conn, now: i64) void {
         switch (c.rx) {
+            // The peer never answered this side's close.
+            .ws_close => c.endTaken(now),
             .last_write => c.endWritten(now),
             else => c.close(),
         }
     }
 
     /// A write to a connection Dart took over failed, or stalled past the
-    /// write timeout, and nothing more goes out. A raw connection tells
-    /// Dart, and ends once Dart closes its sink or aborts.
+    /// write timeout, and nothing more goes out. A WebSocket ends, and
+    /// Dart hears of it at the last event. A raw connection tells Dart,
+    /// and ends once Dart closes its sink or aborts.
     fn takenWriteFailed(c: *Conn, now: i64) void {
         c.tx_at = 0;
         if (c.view.write_failed == 0) {
@@ -1106,8 +1480,9 @@ pub const Conn = struct {
         c.dropQueue();
         c.dropDartOutput();
         switch (c.stage) {
-            .taken => if (c.dart_finished) c.endTaken(now),
+            .taken => if (c.takeover == .web_socket or c.dart_finished) c.endTaken(now),
             .ending => c.endWritten(now),
+            .upgrading => c.close(),
             else => {},
         }
     }
@@ -1138,10 +1513,17 @@ pub const Conn = struct {
         c.endWritten(now);
     }
 
-    /// What Dart queued is out, or the wait for it is over.
+    /// What Dart queued is out, or the wait for it is over. Dart takes
+    /// what a WebSocket queued for it at its next tick, the peer's close
+    /// among it, unless it let go already or no tick comes.
     fn endWritten(c: *Conn, now: i64) void {
-        _ = now;
         c.rx_at = 0;
+        if (c.takeover == .web_socket and !c.aborted and !c.reactor.destroying and c.in_head != null) {
+            c.stage = .draining;
+            c.rx = .drain;
+            c.rx_at = now + ws_drain_wait_ms;
+            return c.schedule();
+        }
         c.close();
     }
 
@@ -1223,6 +1605,23 @@ pub const Conn = struct {
         } else {
             s.parts = .{ bytes, &.{}, &.{} };
         }
+        if (c.dart_out_tail) |t| t.next = s else c.dart_out_head = s;
+        c.dart_out_tail = s;
+        c.reactor.markDirty(c);
+        return true;
+    }
+
+    /// A frame Dart hands over for its WebSocket, `opcode` a
+    /// `ws.WsOpcode`. False when it could not be taken, and `data` stays
+    /// Dart's.
+    pub fn dartFrame(c: *Conn, data: ?[*]u8, len: usize, opcode: u8) bool {
+        const s = c.reactor.gpa.create(Seg) catch return false;
+        s.* = .{
+            .owned = if (data) |p| p[0..len] else null,
+            .heap = true,
+            .ws_opcode = @fromBackingInt(@as(u4, @truncate(opcode))),
+        };
+        if (s.ws_opcode == .close) c.ws_close_sent = true;
         if (c.dart_out_tail) |t| t.next = s else c.dart_out_head = s;
         c.dart_out_tail = s;
         c.reactor.markDirty(c);
@@ -1356,6 +1755,7 @@ pub const Conn = struct {
             .response_done => c.responseSent(now),
             .linger => c.linger(),
             .raw_end => c.endTaken(now),
+            .ws_close => c.wsCloseWritten(now),
         }
     }
 
@@ -1571,6 +1971,10 @@ pub const Conn = struct {
         c.freeInbound();
         c.giveBuffers();
         c.body_store.deinit(r.gpa);
+        if (c.web_socket) |s| {
+            s.deinit();
+            r.gpa.destroy(s);
+        }
         r.gpa.destroy(c);
     }
 };

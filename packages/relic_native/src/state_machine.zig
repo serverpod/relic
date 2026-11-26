@@ -130,6 +130,5 @@ pub fn wsUpgrade(v: *ExchangeView) void {
 }
 
 pub fn wsSend(v: *ExchangeView, data: ?[*]u8, len: usize, opcode: u8) bool {
-    _ = .{ v, data, len, opcode };
-    return false;
+    return connOf(v).dartFrame(data, len, opcode);
 }
