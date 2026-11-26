@@ -14,6 +14,7 @@ const abi = @import("../abi.zig");
 const http = @import("../http.zig");
 const server = @import("server.zig");
 const conn_mod = @import("conn.zig");
+const tls_mod = @import("tls.zig");
 const Events = @import("../reactor.zig").Events;
 const Date = @import("../reactor.zig").Date;
 const SparePool = @import("../reactor.zig").SparePool;
@@ -31,6 +32,7 @@ const Shared = @import("../server.zig").Shared;
 
 /// What a connection reads, parses and writes in while it has a request
 /// to read or a response to write. An idle connection gives them back.
+/// On an HTTPS server they are the `plain` of a tls.Buffers.
 pub const Buffers = struct {
     /// In the reactor's `spare` pool while no connection holds them.
     spare: std.SinglyLinkedList.Node = .{},
@@ -93,6 +95,9 @@ pub const Reactor = struct {
     /// Connections Dart answered or asked something of since the last
     /// tick, which applies it.
     dirty: ConnFifo("dirty_next") = .{},
+    /// Connections whose receive the TLS layer ends from what it
+    /// buffered already, within the tick.
+    tls_ready: ConnFifo("tls_next") = .{},
     events: Events = .{},
     stop: bool = false,
     /// Destroy is taking the connections down.
@@ -113,10 +118,15 @@ pub const Reactor = struct {
     /// Buffers for a connection, from the spare ones when there are any.
     pub fn takeBuffers(self: *Reactor) ?*Buffers {
         if (self.spare.take()) |buffers| return buffers;
+        if (self.server.tls != null) {
+            const secure = self.buffers_gpa.create(tls_mod.Buffers) catch return null;
+            return &secure.plain;
+        }
         return self.buffers_gpa.create(Buffers) catch null;
     }
 
     fn destroyBuffers(self: *Reactor, buffers: *Buffers) void {
+        if (self.server.tls != null) return self.buffers_gpa.destroy(tls_mod.Buffers.of(buffers));
         self.buffers_gpa.destroy(buffers);
     }
 
@@ -143,6 +153,17 @@ pub const Reactor = struct {
     /// tells Dart not to look at the view.
     pub fn postLastEvent(self: *Reactor, c: *Conn) void {
         self.events.postLast(self.gpa, &c.view);
+    }
+
+    /// Lists `c` for the tick to end its receive from what its TLS layer
+    /// buffered.
+    pub fn deferRecv(self: *Reactor, c: *Conn) void {
+        self.tls_ready.push(c);
+    }
+
+    /// Ends the deferred receives, and those they defer in turn.
+    fn runDeferredRecvs(self: *Reactor) void {
+        while (self.tls_ready.pop()) |c| c.runDeferredRecv();
     }
 
     /// Files `c`'s deadline at `at`, under its slot and generation.
@@ -246,6 +267,7 @@ pub const Reactor = struct {
         self.takeIncoming(now);
         self.applyDirty(now);
         self.expireDeadlines(now);
+        self.runDeferredRecvs();
         var wait_ns: u64 = @as(u64, wait_us) * std.time.ns_per_us;
         if (!self.ready.isEmpty() or !self.dirty.isEmpty()) wait_ns = 0;
         if (self.nextDeadline()) |at| {
@@ -255,6 +277,7 @@ pub const Reactor = struct {
         self.loop.poll(.{ .value = @intCast(wait_ns) }) catch {};
         now = nowMs();
         self.expireDeadlines(now);
+        self.runDeferredRecvs();
         if (now >= self.next_trim_ms) {
             self.trimSpareBuffers(kept_spare_buffers);
             self.next_trim_ms = now + trim_spare_ms;
@@ -314,6 +337,7 @@ pub const Reactor = struct {
         }
         // What Dart answered since the last tick goes out first.
         self.applyDirty(nowMs());
+        self.runDeferredRecvs();
         self.loop.poll(.zero) catch {};
         // A request on the ready list is one Dart never took, so nothing
         // of Dart's lets go of its connection. One whose socket is gone
@@ -333,8 +357,10 @@ pub const Reactor = struct {
         // before it closes.
         const until = now + conn_mod.last_write_wait_ms + 1000;
         while (self.live != 0 and nowMs() < until) {
+            self.runDeferredRecvs();
             self.loop.poll(.fromMilliseconds(1)) catch {};
             self.expireDeadlines(nowMs());
+            self.runDeferredRecvs();
         }
         // A connection still here had an operation the loop never gave
         // back. Its memory goes with the reactor.

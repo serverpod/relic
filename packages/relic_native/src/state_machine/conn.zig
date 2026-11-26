@@ -32,6 +32,7 @@ const abi = @import("../abi.zig");
 const http = @import("../http.zig");
 const ws = @import("../ws.zig");
 const reactor_mod = @import("reactor.zig");
+const tls_mod = @import("tls.zig");
 
 const ev = zio.ev;
 const ExchangeView = abi.ExchangeView;
@@ -273,6 +274,12 @@ pub const Conn = struct {
     /// What the WebSocket keeps, once its 101 is queued.
     web_socket: ?*WebSocket = null,
 
+    /// The TLS layer of a connection to an HTTPS server, between the
+    /// socket and the buffers HTTP reads and writes.
+    tls: ?*tls_mod.Session = null,
+    /// Listed in the reactor's `tls_ready`.
+    tls_next: ?*Conn = null,
+
     /// Listed in the reactor's `ready` or `dirty`.
     in_ready: bool = false,
     ready_next: ?*Conn = null,
@@ -299,6 +306,8 @@ pub const Conn = struct {
         /// Waiting for the first byte of a request, with a receive in
         /// flight, or resting on a poll of the socket without buffers.
         idle,
+        /// Running the TLS handshake, from its first byte.
+        handshake,
         /// Reading a head.
         head,
         /// Reading an inline body into `body_store`.
@@ -359,9 +368,15 @@ pub const Conn = struct {
         chunked: http.ChunkedDecoder,
     };
 
-    /// Takes the new socket into service and waits for its first request.
+    /// Takes the new socket into service and waits for its first request,
+    /// or the first byte of its handshake.
     pub fn start(c: *Conn, now: i64) void {
         if (!c.takeBuffers()) return c.close();
+        if (c.reactor.server.tls != null) {
+            const s = c.reactor.gpa.create(tls_mod.Session) catch return c.close();
+            s.* = .{};
+            c.tls = s;
+        }
         c.waitForRequest(now);
     }
 
@@ -370,6 +385,7 @@ pub const Conn = struct {
         const buffers = c.reactor.takeBuffers() orelse return false;
         c.buffers = buffers;
         c.scan = .{ .lines = &buffers.lines };
+        if (c.tls) |s| s.takeBuffers(tls_mod.Buffers.of(buffers));
         return true;
     }
 
@@ -378,6 +394,7 @@ pub const Conn = struct {
     fn giveBuffers(c: *Conn) void {
         const buffers = c.buffers orelse return;
         c.buffers = null;
+        if (c.tls) |s| s.giveBuffers();
         c.reactor.giveBuffers(buffers);
     }
 
@@ -430,6 +447,11 @@ pub const Conn = struct {
     pub fn expire(c: *Conn, now: i64) void {
         if (c.tx_at != 0 and c.tx_at <= now) {
             c.tx_at = 0;
+            // The close_notify of a closing connection took too long.
+            if (c.stage == .closing) {
+                if (c.send_busy) c.reactor.loop.cancel(&c.send.c);
+                return;
+            }
             // A peer that takes nothing for the write timeout.
             return c.sendFailed();
         }
@@ -439,7 +461,7 @@ pub const Conn = struct {
             c.aux_at = 0;
             if (c.recv_busy) {
                 c.cancel = .deadline;
-                c.reactor.loop.cancel(&c.recv.c);
+                c.cancelRecv();
             } else if (c.poll_busy) {
                 c.cancel = .deadline;
                 c.reactor.loop.cancel(&c.poll.c);
@@ -454,10 +476,32 @@ pub const Conn = struct {
             // socket waits in place of the receive.
             const waiting = c.stage == .idle or c.stage == .taken;
             if (waiting and c.recv_busy and c.rpos == c.rend and c.cancel == .none) {
+                // Part of a record is in, or records go out: again later.
+                if (!c.buffersFree()) {
+                    c.aux_at = now + rest_after_ms;
+                    return;
+                }
                 c.cancel = .rest;
-                c.reactor.loop.cancel(&c.recv.c);
+                c.cancelRecv();
             }
         }
+    }
+
+    /// Whether the buffers hold nothing the TLS layer still needs: no
+    /// part of a record that came, and none that goes out. Always for
+    /// plain HTTP.
+    fn buffersFree(c: *const Conn) bool {
+        const s = c.tls orelse return true;
+        return !c.send_busy and s.buffersEmpty();
+    }
+
+    /// Cancels the receive in flight. A deferred one ends at the tick's
+    /// run of the deferred receives, which reads `cancel`.
+    fn cancelRecv(c: *Conn) void {
+        if (c.tls) |s| {
+            if (s.deferred) return;
+        }
+        c.reactor.loop.cancel(&c.recv.c);
     }
 
     /// Receives into the free end of `buffers.read`, after moving what is
@@ -489,6 +533,9 @@ pub const Conn = struct {
 
     fn postRecvInto(c: *Conn, into: []u8) void {
         std.debug.assert(!c.recv_busy);
+        if (c.tls) |s| {
+            if (s.phase != .done) return c.tlsRecv(s, into);
+        }
         c.recv = .init(c.stream.socket.handle, .fromSlice(into, &c.recv_iov), .{});
         c.recv.c.userdata = c;
         c.recv.c.callback = onRecv;
@@ -498,12 +545,170 @@ pub const Conn = struct {
 
     fn onRecv(_: *ev.Loop, completion: *ev.Completion) void {
         const c: *Conn = @ptrCast(@alignCast(completion.userdata.?));
+        c.recvDone(c.recv.getResult());
+        c.settle();
+    }
+
+    /// Ends the receive in flight with `result`.
+    fn recvDone(c: *Conn, result: ev.NetRecv.Error!usize) void {
+        c.received(result, c.endRecv());
+    }
+
+    /// Takes the receive out of flight, and what it was cancelled for.
+    fn endRecv(c: *Conn) Cancel {
         c.recv_busy = false;
         const cancel = c.cancel;
         c.cancel = .none;
-        const result = c.recv.getResult();
-        c.received(result, cancel);
+        return cancel;
+    }
+
+    /// The receive of a TLS connection: from the records buffered
+    /// already, at the reactor's next run of the deferred receives, or
+    /// from the socket.
+    fn tlsRecv(c: *Conn, s: *tls_mod.Session, into: []u8) void {
+        c.recv_busy = true;
+        s.into = into;
+        if (s.hasInput()) {
+            s.deferred = true;
+            return c.reactor.deferRecv(c);
+        }
+        c.postCipherRecv(s);
+    }
+
+    /// Receives the socket's next bytes into the TLS layer's input.
+    fn postCipherRecv(c: *Conn, s: *tls_mod.Session) void {
+        const room = s.inputRoom(tls_mod.Buffers.of(c.buffers.?));
+        // A receive into no room reads as the end of the stream.
+        std.debug.assert(room.len > 0);
+        c.recv = .init(c.stream.socket.handle, .fromSlice(room, &c.recv_iov), .{});
+        c.recv.c.userdata = c;
+        c.recv.c.callback = onTlsRecv;
+        c.reactor.loop.add(&c.recv.c);
+    }
+
+    fn onTlsRecv(_: *ev.Loop, completion: *ev.Completion) void {
+        const c: *Conn = @ptrCast(@alignCast(completion.userdata.?));
+        c.tlsReceived(c.recv.getResult());
         c.settle();
+    }
+
+    fn tlsReceived(c: *Conn, result: ev.NetRecv.Error!usize) void {
+        const s = c.tls.?;
+        if (c.stage == .closing or c.stage == .closed) return c.recvDone(result);
+        const n = result catch |err| return c.recvDone(err);
+        if (n == 0) {
+            // An end inside a record cuts the stream short.
+            return c.recvDone(if (s.endsCleanly()) 0 else error.ConnectionResetByPeer);
+        }
+        s.received(n);
+        c.tlsInput(s, n);
+    }
+
+    /// Ends a receive the reactor deferred, from what the TLS layer has
+    /// buffered. Called by the tick, outside any other callback.
+    pub fn runDeferredRecv(c: *Conn) void {
+        const s = c.tls.?;
+        s.deferred = false;
+        if (c.stage == .closing or c.stage == .closed) {
+            c.recvDone(error.Canceled);
+        } else if (s.phase == .done) {
+            // TLS ended while the receive waited, which reads raw now. A
+            // deadline that passed meanwhile was the TLS receive's, and
+            // the lingering close sets its own.
+            _ = c.endRecv();
+            c.postRecvInto(s.into);
+        } else {
+            c.tlsInput(s, 0);
+        }
+        c.settle();
+    }
+
+    /// Moves the TLS layer on with what its input holds, `n` bytes of
+    /// which just came.
+    fn tlsInput(c: *Conn, s: *tls_mod.Session, n: usize) void {
+        switch (s.phase) {
+            .first => c.tlsFirstByte(s, nowMs()),
+            .handshake => c.tlsHandshake(s, nowMs()),
+            .open => c.tlsDeliver(s),
+            .done => {
+                // A read of a lingering close, which drops what it reads.
+                s.dropInput();
+                c.recvDone(@min(n, s.into.len));
+            },
+        }
+    }
+
+    /// The first byte is in. The wait for it was idle, and the handshake
+    /// is work under the header deadline, as the head that follows it is.
+    fn tlsFirstByte(c: *Conn, s: *tls_mod.Session, now: i64) void {
+        // A rest that lost to the input has nothing to do.
+        if (c.cancel != .none and c.cancel != .rest) return c.recvDone(error.Canceled);
+        c.cancel = .none;
+        const b = tls_mod.Buffers.of(c.buffers.?);
+        c.beginHead(now);
+        if (!tls_mod.Session.opensRecord(s.firstByte(b))) {
+            // Plain HTTP, or nothing a handshake would answer, gets a
+            // plain 400, as Go's server answers it.
+            _ = c.endRecv();
+            s.phase = .done;
+            s.dropInput();
+            return c.statusAndClose("400 Bad Request");
+        }
+        c.stage = .handshake;
+        s.beginHandshake(b, c.reactor.server.tls.?, c.reactor.gpa) catch {
+            _ = c.endRecv();
+            s.phase = .done;
+            return c.close();
+        };
+        c.tlsHandshake(s, now);
+    }
+
+    /// Runs the handshake on what came, sends the server's flight, and
+    /// receives the client's next one.
+    fn tlsHandshake(c: *Conn, s: *tls_mod.Session, now: i64) void {
+        if (c.cancel != .none) return c.recvDone(error.Canceled);
+        const step = s.handshake(c.send_busy) catch return c.tlsHandshakeFailed(s, now);
+        switch (step) {
+            .more => c.postCipherRecv(s),
+            .send => {
+                c.postCipherSend(s, 0, now);
+                c.postCipherRecv(s);
+            },
+            .done => {
+                _ = c.endRecv();
+                // The handshake was work. The wait for the first request
+                // is idle, and the request may be in already.
+                c.endRequest();
+                if (c.reactor.stop) return c.close();
+                c.waitForRequest(now);
+            },
+        }
+    }
+
+    /// The handshake failed. Its alert goes out, then a lingering close,
+    /// through which a peer that already sent more still reads the alert.
+    /// Without an alert the connection closes.
+    fn tlsHandshakeFailed(c: *Conn, s: *tls_mod.Session, now: i64) void {
+        _ = c.endRecv();
+        if (!s.failHandshake()) return c.close();
+        c.rx_at = 0;
+        c.aux_at = 0;
+        c.stage = .writing;
+        // The segment carries its mark alone. The alert is in the TLS
+        // layer's output, which a send in flight takes with it.
+        c.seg_head = .{ .parts = .{ &.{}, &.{}, &.{} }, .mark = .linger };
+        c.pushSeg(&c.seg_head);
+        if (!c.send_busy) c.postCipherSend(s, 0, now);
+    }
+
+    /// Ends the receive with the cleartext the buffered records hold, or
+    /// receives more of a record that is not all in.
+    fn tlsDeliver(c: *Conn, s: *tls_mod.Session) void {
+        const n = s.read(s.into) catch return c.recvDone(error.ConnectionResetByPeer);
+        if (s.rekeyDue()) c.rekey(s);
+        if (n > 0 or s.peer_closed) return c.recvDone(n);
+        if (c.cancel != .none) return c.recvDone(error.Canceled);
+        c.postCipherRecv(s);
     }
 
     fn received(c: *Conn, result: ev.NetRecv.Error!usize, cancel: Cancel) void {
@@ -537,6 +742,12 @@ pub const Conn = struct {
         // completes ahead of its cancel still brings.
         if (cancel == .deadline) return c.timedOut();
         switch (c.stage) {
+            // The handshake ends its receives itself, but for the end of
+            // the stream.
+            .handshake => {
+                std.debug.assert(n == 0);
+                c.close();
+            },
             .idle, .head => {
                 if (n == 0) return c.close();
                 c.rend += @intCast(n);
@@ -591,6 +802,11 @@ pub const Conn = struct {
     fn rest(c: *Conn) void {
         const quiet = (c.stage == .idle or c.stage == .taken) and c.rpos == c.rend;
         if (!quiet) return c.postRecv();
+        if (!c.buffersFree()) {
+            c.aux_at = nowMs() + rest_after_ms;
+            c.schedule();
+            return c.postRecv();
+        }
         c.giveBuffers();
         c.poll = .init(c.stream.socket.handle, .recv);
         c.poll.c.userdata = c;
@@ -1452,7 +1668,7 @@ pub const Conn = struct {
             return c.endTaken(now);
         }
         c.pushInbound(.{ .ptr = null, .len = 0, .last = true, .ok = eof });
-        if (!c.recv_busy and c.rpos == c.rend) c.giveBuffers();
+        if (!c.recv_busy and c.rpos == c.rend and c.buffersFree()) c.giveBuffers();
     }
 
     /// A deadline of a connection Dart took over passed.
@@ -1530,14 +1746,13 @@ pub const Conn = struct {
     /// Stops reading the peer. What is in flight is cancelled, and its
     /// completion does nothing.
     fn stopReading(c: *Conn) void {
-        const loop = &c.reactor.loop;
         if (c.recv_busy) {
             c.cancel = .stop;
-            loop.cancel(&c.recv.c);
+            c.cancelRecv();
         }
         if (c.poll_busy) {
             c.cancel = .stop;
-            loop.cancel(&c.poll.c);
+            c.reactor.loop.cancel(&c.poll.c);
         }
     }
 
@@ -1691,6 +1906,9 @@ pub const Conn = struct {
             if (c.stage == .closing or c.stage == .closed or c.send_busy) return;
         }
         if (c.out_head == null) return;
+        if (c.tls) |s| {
+            if (s.phase == .open) return c.flushTls(s, now);
+        }
         var n: usize = 0;
         var next = c.out_head;
         gather: while (next) |s| : (next = s.next) {
@@ -1717,6 +1935,98 @@ pub const Conn = struct {
         const result = c.send.getResult();
         c.sent(result);
         c.settle();
+    }
+
+    /// Encrypts what is queued, as much as one record holds, and sends
+    /// the records. The marks of what they carry fire once they are
+    /// written. Records that cannot be made fail the connection as a
+    /// write timeout does, at once.
+    fn flushTls(c: *Conn, s: *tls_mod.Session, now: i64) void {
+        if (!c.takeBuffers()) return c.failNow(now);
+        const b = tls_mod.Buffers.of(c.buffers.?);
+        const stage = b.stage();
+        var n: usize = 0;
+        var next = c.out_head;
+        gather: while (next) |seg| : (next = seg.next) {
+            for (seg.parts) |part| {
+                const k = @min(part.len, stage.len - n);
+                @memcpy(stage[n..][0..k], part[0..k]);
+                n += k;
+                if (n == stage.len) break :gather;
+            }
+        }
+        const clear = s.seal(stage[0..n]) catch return c.failNow(now);
+        c.postCipherSend(s, clear, now);
+    }
+
+    /// Sends the KeyUpdate the records read made due, unless a send is in
+    /// flight, whose next record carries it, as one queued now does.
+    fn rekey(c: *Conn, s: *tls_mod.Session) void {
+        if (c.send_busy) return;
+        const now = nowMs();
+        if (c.out_head != null) return c.flush(now);
+        s.sealRekey() catch return c.failNow(now);
+        c.postCipherSend(s, 0, now);
+    }
+
+    /// Fails the connection at the next look at its deadlines, outside
+    /// whatever flushed.
+    fn failNow(c: *Conn, now: i64) void {
+        c.tx_at = now;
+        c.schedule();
+    }
+
+    /// Sends what the TLS layer has to send, which carries `clear` bytes
+    /// of the out queue.
+    fn postCipherSend(c: *Conn, s: *tls_mod.Session, clear: usize, now: i64) void {
+        s.out_clear = clear;
+        c.postCipherSendRest(s, now);
+    }
+
+    fn postCipherSendRest(c: *Conn, s: *tls_mod.Session, now: i64) void {
+        std.debug.assert(!c.send_busy);
+        const ms = c.reactor.server.options.write_timeout_ms;
+        c.tx_at = if (ms == 0) 0 else now + ms;
+        c.schedule();
+        const bytes = s.pendingOutput();
+        std.debug.assert(bytes.len > 0);
+        c.send = .init(c.stream.socket.handle, .fromSlice(bytes, &c.send_iov), .{});
+        c.send.c.userdata = c;
+        c.send.c.callback = onTlsSend;
+        c.send_busy = true;
+        c.reactor.loop.add(&c.send.c);
+    }
+
+    fn onTlsSend(_: *ev.Loop, completion: *ev.Completion) void {
+        const c: *Conn = @ptrCast(@alignCast(completion.userdata.?));
+        c.send_busy = false;
+        c.tlsSent(c.send.getResult());
+        c.settle();
+    }
+
+    /// Sends the rest of the records, and once they are all written,
+    /// moves the out queue on by the cleartext they carried.
+    fn tlsSent(c: *Conn, result: ev.NetSend.Error!usize) void {
+        const s = c.tls.?;
+        const n = result catch |err| {
+            s.wire_clean = false;
+            return c.sent(err);
+        };
+        s.sent(n);
+        if (s.pendingOutput().len > 0) {
+            if (c.stage == .closing or c.stage == .closed) {
+                s.wire_clean = false;
+                return;
+            }
+            return c.postCipherSendRest(s, nowMs());
+        }
+        const clear = s.out_clear;
+        s.out_clear = 0;
+        c.sent(clear);
+        // A connection that rests, or a raw one whose peer is done, gives
+        // back the buffers the records went out from.
+        const resting = c.poll_busy or (c.takeover == .raw and c.peer_done);
+        if (resting and !c.recv_busy and c.buffers != null and c.rpos == c.rend and c.buffersFree()) c.giveBuffers();
     }
 
     fn sent(c: *Conn, result: ev.NetSend.Error!usize) void {
@@ -1855,12 +2165,27 @@ pub const Conn = struct {
     fn linger(c: *Conn) void {
         c.endRequest();
         if (c.buffers == null) return c.close();
+        if (c.tls) |s| {
+            if (s.phase == .open) return c.lingerTls(s);
+        }
         c.shut = .init(c.stream.socket.handle, .send);
         c.shut.c.userdata = c;
         c.shut.c.callback = onShutdown;
         c.shut_busy = true;
         c.stage = .lingering;
         c.reactor.loop.add(&c.shut.c);
+    }
+
+    /// Sends close_notify ahead of the shutdown of a lingering close, as
+    /// a raw segment once TLS is over.
+    fn lingerTls(c: *Conn, s: *tls_mod.Session) void {
+        // close_notify is sealed in the output buffer.
+        if (!c.takeBuffers()) return c.linger();
+        const record = s.closeNotify() orelse return c.linger();
+        const seg = c.reactor.gpa.create(Seg) catch return c.linger();
+        seg.* = .{ .parts = .{ record, &.{}, &.{} }, .heap = true, .mark = .linger };
+        c.pushSeg(seg);
+        c.flush(nowMs());
     }
 
     fn onShutdown(_: *ev.Loop, completion: *ev.Completion) void {
@@ -1900,9 +2225,13 @@ pub const Conn = struct {
         const loop = &c.reactor.loop;
         if (c.recv_busy) {
             c.cancel = .close;
-            loop.cancel(&c.recv.c);
+            c.cancelRecv();
         }
-        if (c.send_busy) loop.cancel(&c.send.c);
+        if (c.send_busy) {
+            // A record may go out cut short, and close_notify with it.
+            if (c.tls) |s| s.wire_clean = false;
+            loop.cancel(&c.send.c);
+        }
         if (c.poll_busy) loop.cancel(&c.poll.c);
         if (c.shut_busy) loop.cancel(&c.shut.c);
         c.settle();
@@ -1922,16 +2251,42 @@ pub const Conn = struct {
         c.reactor.postEvent(c);
     }
 
-    /// Closes the socket once a closing connection has nothing in flight.
+    /// Closes the socket once a closing connection has nothing in flight,
+    /// after close_notify under TLS. Destroy sends none.
     fn settle(c: *Conn) void {
         if (c.stage != .closing) return;
         if (c.recv_busy or c.send_busy or c.poll_busy or c.shut_busy) return;
+        if (c.tls) |s| {
+            // close_notify is sealed in the output buffer.
+            if (!c.reactor.destroying and s.phase == .open and c.takeBuffers()) {
+                if (s.closeNotify()) |record| return c.sendNotify(record);
+            }
+        }
         c.stage = .closed;
         c.dropQueue();
         c.close_op = .init(c.stream.socket.handle);
         c.close_op.c.userdata = c;
         c.close_op.c.callback = onClose;
         c.reactor.loop.add(&c.close_op.c);
+    }
+
+    /// Sends close_notify, or the alert a failed read queued, for
+    /// lingering_close_ms at most.
+    fn sendNotify(c: *Conn, record: []const u8) void {
+        c.tx_at = nowMs() + lingering_close_ms;
+        c.schedule();
+        c.send = .init(c.stream.socket.handle, .fromSlice(record, &c.send_iov), .{});
+        c.send.c.userdata = c;
+        c.send.c.callback = onNotifySent;
+        c.send_busy = true;
+        c.reactor.loop.add(&c.send.c);
+    }
+
+    fn onNotifySent(_: *ev.Loop, completion: *ev.Completion) void {
+        const c: *Conn = @ptrCast(@alignCast(completion.userdata.?));
+        c.send_busy = false;
+        c.tx_at = 0;
+        c.settle();
     }
 
     fn onClose(_: *ev.Loop, completion: *ev.Completion) void {
@@ -1972,6 +2327,10 @@ pub const Conn = struct {
         c.giveBuffers();
         c.body_store.deinit(r.gpa);
         if (c.web_socket) |s| {
+            s.deinit();
+            r.gpa.destroy(s);
+        }
+        if (c.tls) |s| {
             s.deinit();
             r.gpa.destroy(s);
         }

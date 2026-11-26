@@ -51,6 +51,7 @@ test {
     _ = @import("http.zig");
     _ = @import("ws.zig");
     _ = @import("mpsc.zig");
+    _ = @import("state_machine/tls.zig");
     _ = @import("state_machine/tests.zig");
 }
 

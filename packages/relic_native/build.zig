@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
     });
     const strip = b.option(bool, "strip", "Strip debug info (used for published binaries)") orelse false;
     const sanitize_thread = b.option(bool, "sanitize-thread", "Build the unit tests under ThreadSanitizer") orelse false;
+    const with_tests = b.option(bool, "tests", "Define the test step, which fetches tls.zig (default true)") orelse true;
     const backend = b.option([]const u8, "backend", "zio's event loop backend: poll, linux, epoll, kqueue, io_uring or iocp (default: the platform's)");
     const core = b.option(Core, "core", "The connection core: fiber or state_machine (default fiber)") orelse .fiber;
     const root_source = b.path(switch (core) {
@@ -40,11 +41,18 @@ pub fn build(b: *std.Build) void {
         // zio allows only with more than one executor per group.
         .scheduling = if (target.result.os.tag == .windows) "pinned" else "single_executor",
     });
-    // Only the fiber core speaks TLS through ztls, which builds AWS-LC.
-    const ztls = if (core == .fiber)
-        (b.lazyDependency("ztls", .{ .target = target, .optimize = optimize }) orelse return)
-    else
-        null;
+    // Both cores speak TLS through ztls, which builds AWS-LC: the fiber
+    // core through ztls's protocol in Zig, and the state machine core
+    // through its session on AWS-LC's libssl. The state machine core's
+    // tests reach it with tls.zig's client.
+    const ztls = b.dependency("ztls", .{
+        .target = target,
+        .optimize = optimize,
+        .impl = switch (core) {
+            .fiber => "native",
+            .state_machine => "libssl",
+        },
+    });
 
     // The Dart DL API header, translated once and imported as a module by
     // the library and the tests. @cImport is gone from the language as of
@@ -80,7 +88,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     module.addImport("zio", zio.module("zio"));
-    if (ztls) |dep| module.addImport("ztls", dep.module("ztls"));
+    module.addImport("ztls", ztls.module("ztls"));
     module.addImport("dart_dl", dart_dl_module);
     module.addIncludePath(b.path("src/dart-dl"));
     module.addCSourceFile(.{ .file = b.path("src/dart-dl/dart_api_dl.c"), .flags = &.{} });
@@ -111,7 +119,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = sanitize_thread,
     });
     test_module.addImport("zio", zio.module("zio"));
-    if (ztls) |dep| test_module.addImport("ztls", dep.module("ztls"));
+    test_module.addImport("ztls", ztls.module("ztls"));
     test_module.addImport("dart_dl", dart_dl_module);
     test_module.addIncludePath(b.path("src/dart-dl"));
     test_module.addCSourceFile(.{ .file = b.path("src/dart-dl/dart_api_dl.c"), .flags = &.{} });
@@ -125,6 +133,7 @@ pub fn build(b: *std.Build) void {
     test_module.addAnonymousImport("test_certs", .{
         .root_source_file = test_certs.add("test_certs.zig",
             \\pub const ca = @embedFile("ca_cert.pem");
+            \\pub const client_key = @embedFile("client_key.pem");
             \\pub const chain = @embedFile("localhost_cert.pem");
             \\pub const key = @embedFile("localhost_key.pem");
             \\pub const encrypted_key = @embedFile("localhost_encrypted_key.pem");
@@ -135,11 +144,21 @@ pub fn build(b: *std.Build) void {
             \\pub const rsa_chain = @embedFile("localhost_rsa_cert.pem");
             \\pub const rsa_pkcs1_key = @embedFile("localhost_rsa_pkcs1_key.pem");
             \\pub const rsa_legacy_key = @embedFile("localhost_rsa_legacy_key.pem");
+            \\pub const rsa2560_chain = @embedFile("localhost_rsa2560_cert.pem");
+            \\pub const rsa2560_key = @embedFile("localhost_rsa2560_key.pem");
+            \\pub const long_chain = @embedFile("localhost_long_cert.pem");
             \\
         ),
     });
-    const tests = b.addTest(.{ .root_module = test_module });
-    b.step("test", "Run the native unit tests").dependOn(&b.addRunArtifact(tests).step);
+    // tls.zig is the tests' alone. The hook builds the library with
+    // -Dtests=false, which leaves it unfetched.
+    if (with_tests) {
+        if (b.lazyDependency("tls", .{ .target = target, .optimize = optimize })) |tls| {
+            test_module.addImport("tls", tls.module("tls"));
+            const tests = b.addTest(.{ .root_module = test_module });
+            b.step("test", "Run the native unit tests").dependOn(&b.addRunArtifact(tests).step);
+        }
+    }
 
     // The hello route on zio alone, the baseline the adapter's cost is
     // measured against. Not part of the default build.
