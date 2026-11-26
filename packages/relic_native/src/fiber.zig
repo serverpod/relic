@@ -64,6 +64,7 @@ const tickWithSignalStack = @import("fiber/reactor.zig").tickWithSignalStack;
 const unbindThread = @import("fiber/reactor.zig").unbindThread;
 const wantWriter = @import("fiber/conn.zig").wantWriter;
 
+pub const id = 0;
 pub const Server = @import("fiber/server.zig").Server;
 pub const Reactor = @import("fiber/reactor.zig").Reactor;
 

@@ -30,6 +30,7 @@ pub const ExchangeView = abi.ExchangeView;
 const Conn = conn.Conn;
 const Response = @import("exports.zig").Response;
 
+pub const id = 1;
 pub const Server = server.Server;
 pub const Reactor = reactor.Reactor;
 pub const createReactor = reactor.create;
