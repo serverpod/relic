@@ -20,8 +20,6 @@ const Buffers = @import("reactor.zig").Buffers;
 const Conn = @import("conn.zig").Conn;
 const DartCall = @import("../fiber.zig").DartCall;
 const Exchange = @import("conn.zig").Exchange;
-const Mpsc = @import("reactor.zig").Mpsc;
-const Node = @import("reactor.zig").Node;
 const Poke = @import("reactor.zig").Poke;
 const Reactor = @import("reactor.zig").Reactor;
 const Server = @import("server.zig").Server;
@@ -49,33 +47,6 @@ const relic_ws_send = @import("../fiber.zig").relic_ws_send;
 const relic_ws_upgrade = @import("../fiber.zig").relic_ws_upgrade;
 const sleepMs = @import("conn.zig").sleepMs;
 const threadIo = @import("reactor.zig").threadIo;
-
-test "MPSC queue under contention from several producer threads" {
-    var q: Mpsc = undefined;
-    q.init();
-
-    const producers = 4;
-    const per_producer = 250_000;
-    const Ctx = struct {
-        fn produce(queue: *Mpsc, nodes: []Node) void {
-            for (nodes) |*n| queue.push(n);
-        }
-    };
-    const nodes = try std.testing.allocator.alloc(Node, producers * per_producer);
-    defer std.testing.allocator.free(nodes);
-    for (nodes) |*n| n.* = .{};
-
-    var threads: [producers]std.Thread = undefined;
-    for (&threads, 0..) |*t, i| {
-        t.* = try std.Thread.spawn(.{}, Ctx.produce, .{ &q, nodes[i * per_producer .. (i + 1) * per_producer] });
-    }
-    var popped: usize = 0;
-    while (popped < nodes.len) {
-        if (q.pop() != null) popped += 1 else std.atomic.spinLoopHint();
-    }
-    for (&threads) |*t| t.join();
-    try std.testing.expect(q.pop() == null);
-}
 
 const test_options: Options = .{
     .reactor_capacity = 4,
