@@ -84,6 +84,7 @@ test {
     _ = abi;
     _ = http;
     _ = ws;
+    _ = @import("mpsc.zig");
     _ = @import("fiber/tests.zig");
 }
 

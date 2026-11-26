@@ -14,6 +14,8 @@ const http_date_len = abi.http_date_len;
 const max_head = http.max_head;
 const max_headers = http.max_headers;
 const formatHttpDate = http.formatHttpDate;
+const Node = @import("../mpsc.zig").Node;
+const Mpsc = @import("../mpsc.zig").Mpsc;
 
 const Conn = @import("conn.zig").Conn;
 const Connection = @import("conn.zig").Connection;
@@ -35,51 +37,6 @@ pub const libc = struct {
     extern "c" fn read(fd: c_int, buf: [*]u8, len: usize) isize;
     pub extern "c" fn close(fd: c_int) c_int;
     pub extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
-};
-
-pub const Node = struct {
-    next: std.atomic.Value(?*Node) = .init(null),
-};
-
-/// Intrusive MPSC queue (Vyukov), for what crosses from the acceptor
-/// thread to a reactor. Producers on any thread, one consumer.
-pub const Mpsc = struct {
-    head: std.atomic.Value(*Node), // producers swap here
-    tail: *Node, // consumer only
-    stub: Node = .{},
-
-    pub fn init(self: *Mpsc) void {
-        self.* = .{ .head = .init(&self.stub), .tail = &self.stub };
-    }
-
-    pub fn push(self: *Mpsc, n: *Node) void {
-        n.next.store(null, .monotonic);
-        const prev = self.head.swap(n, .acq_rel);
-        prev.next.store(n, .release);
-    }
-
-    pub fn pop(self: *Mpsc) ?*Node {
-        var tail = self.tail;
-        var next = tail.next.load(.acquire);
-        if (tail == &self.stub) {
-            const n = next orelse return null;
-            self.tail = n;
-            tail = n;
-            next = n.next.load(.acquire);
-        }
-        if (next) |n| {
-            self.tail = n;
-            return tail;
-        }
-        // A producer is between its swap and its link. Report empty.
-        if (tail != self.head.load(.acquire)) return null;
-        self.push(&self.stub);
-        if (tail.next.load(.acquire)) |n| {
-            self.tail = n;
-            return tail;
-        }
-        return null;
-    }
 };
 
 /// A plain FIFO for what stays on the reactor thread.

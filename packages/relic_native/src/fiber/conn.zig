@@ -31,7 +31,7 @@ const isValidCloseCode = ws.isValidCloseCode;
 
 const Buffers = @import("reactor.zig").Buffers;
 const Fifo = @import("reactor.zig").Fifo;
-const Node = @import("reactor.zig").Node;
+const Node = @import("../mpsc.zig").Node;
 const Reactor = @import("reactor.zig").Reactor;
 const Task = @import("reactor.zig").Task;
 const body_store_keep = @import("reactor.zig").body_store_keep;
