@@ -51,6 +51,7 @@ pub fn exportAll(comptime Api: type) void {
 
 /// The calls of the core `Core`, which gives:
 ///
+/// - `id`, what relic_native_core answers,
 /// - `Server` and `Reactor`, a Reactor holding its server.Shared as
 ///   `shared`, its Events as `events` and its Server as `server`,
 /// - `createReactor`, `stopReactor`, `destroyReactor`, `tick` and
@@ -70,6 +71,12 @@ pub fn Abi(comptime Core: type) type {
             // Every isolate that binds calls this. Dart_InitializeApiDL fills
             // the same function pointers each time, so repeats are harmless.
             return dart.Dart_InitializeApiDL(data);
+        }
+
+        /// The connection core this library is built with: 0 for the fiber
+        /// core, 1 for the state machine core.
+        pub fn relic_native_core() callconv(.c) u8 {
+            return Core.id;
         }
 
         /// Creates the server for `group`, or returns the one that exists,
