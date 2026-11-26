@@ -125,7 +125,7 @@ enum _BindFailure {
   password,
 }
 
-/// An [Adapter] backed by the Zig HTTP server in `src/relic_native.zig`.
+/// An [Adapter] backed by the Zig HTTP server under `src/`.
 ///
 /// The native side accepts connections on a thread of its own. It parses
 /// requests and writes responses on this isolate's thread while [_drain]
@@ -931,7 +931,7 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
     final view = _stage == _Stage.webSocket ? null : _view;
     if (view == null) {
       // Answered before the body was read. The native side drains the
-      // rest or closes the connection (max_discard in relic_native.zig).
+      // rest or closes the connection (max_discard in fiber.zig).
       unawaited(controller.close());
       return;
     }

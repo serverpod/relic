@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) void {
     const zlib_flags = [_][]const u8{ "-DHAVE_UNISTD_H", "-DHAVE_STDARG_H", "-DZ_HAVE_STDARG_H" };
 
     const module = b.createModule(.{
-        .root_source_file = b.path("src/relic_native.zig"),
+        .root_source_file = b.path("src/fiber.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -90,7 +90,7 @@ pub fn build(b: *std.Build) void {
     // library Dart loads. A sanitizer runtime must be in the process from
     // the start, which a dlopen into the Dart VM is not.
     const test_module = b.createModule(.{
-        .root_source_file = b.path("src/relic_native.zig"),
+        .root_source_file = b.path("src/fiber.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
