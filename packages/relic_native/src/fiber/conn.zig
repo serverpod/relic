@@ -41,10 +41,10 @@ const Reactor = @import("reactor.zig").Reactor;
 const Task = @import("reactor.zig").Task;
 const dart_bytes = @import("server.zig").dart_bytes;
 const millis = @import("reactor.zig").millis;
-const nowMs = @import("reactor.zig").nowMs;
+const nowMs = @import("../reactor.zig").nowMs;
 const stampDate = @import("reactor.zig").stampDate;
 const swept_write_max = @import("reactor.zig").swept_write_max;
-const threadIo = @import("reactor.zig").threadIo;
+const threadIo = @import("../reactor.zig").threadIo;
 
 /// How long a close frame this side sent waits for the peer's answer
 /// before the connection ends anyway.
@@ -230,13 +230,13 @@ pub fn ioOf(ex: *const Exchange) std.Io {
 /// list after every tick with relic_reactor_events. The address is all
 /// Dart gets.
 fn postExchangeEvent(ex: *Exchange) void {
-    ex.reactor.events.append(ex.reactor.gpa, @intFromPtr(&ex.view)) catch {};
+    ex.reactor.events.post(ex.reactor.gpa, &ex.view);
 }
 
 /// The last event of a hijacked connection, posted by a frame about to
 /// die. The low bit of the address tells Dart not to look at the view.
 fn postLastEvent(ex: *Exchange) void {
-    ex.reactor.events.append(ex.reactor.gpa, @intFromPtr(&ex.view) | 1) catch {};
+    ex.reactor.events.postLast(ex.reactor.gpa, &ex.view);
 }
 
 pub fn handleConn(r: *Reactor, stream: zio.net.Stream) void {
@@ -315,7 +315,7 @@ fn onParkedWake(_: *zio.ev.Loop, completion: *zio.ev.Completion) void {
     const c: *Connection = @ptrCast(@alignCast(completion.userdata.?));
     const r = c.reactor;
     r.resumes.push(&c.resume_node);
-    r.pokeWaiter();
+    r.waiter.poke();
 }
 
 /// The task of a connection that was parked.

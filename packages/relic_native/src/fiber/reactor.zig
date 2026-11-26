@@ -3,9 +3,7 @@
 //! acceptor and Dart feed it, and the buffers its connections borrow.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const zio = @import("zio");
-const dart = @import("dart_dl");
 const abi = @import("../abi.zig");
 const http = @import("../http.zig");
 const Options = abi.Options;
@@ -13,7 +11,13 @@ const HeaderSlot = abi.HeaderSlot;
 const http_date_len = abi.http_date_len;
 const max_head = http.max_head;
 const max_headers = http.max_headers;
-const formatHttpDate = http.formatHttpDate;
+const Waiter = @import("../reactor.zig").Waiter;
+const Events = @import("../reactor.zig").Events;
+const Date = @import("../reactor.zig").Date;
+const SparePool = @import("../reactor.zig").SparePool;
+const kept_spare_buffers = @import("../reactor.zig").kept_spare_buffers;
+const trim_spare_ms = @import("../reactor.zig").trim_spare_ms;
+const nowMs = @import("../reactor.zig").nowMs;
 const Node = @import("../mpsc.zig").Node;
 const Mpsc = @import("../mpsc.zig").Mpsc;
 
@@ -24,20 +28,6 @@ const Server = @import("server.zig").Server;
 const handleConn = @import("conn.zig").handleConn;
 const resumeConn = @import("conn.zig").resumeConn;
 const startWriter = @import("conn.zig").startWriter;
-
-/// What the waiter's pipe and the POSIX-only tests need from libc. The
-/// pipe is polled next to the loop's handle, which std.Io cannot do. Not
-/// used on Windows, where a socket is not a C runtime descriptor and
-/// `close` aborts the process.
-pub const libc = struct {
-    pub extern "c" fn pipe(fds: *[2]c_int) c_int;
-    pub extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
-    pub extern "c" fn connect(fd: c_int, addr: *const anyopaque, len: u32) c_int;
-    pub extern "c" fn write(fd: c_int, buf: [*]const u8, len: usize) isize;
-    extern "c" fn read(fd: c_int, buf: [*]u8, len: usize) isize;
-    pub extern "c" fn close(fd: c_int) c_int;
-    pub extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
-};
 
 /// A plain FIFO for what stays on the reactor thread.
 pub const Fifo = struct {
@@ -73,22 +63,11 @@ pub fn millis(ms: i64) std.Io.Timeout {
     return .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
 }
 
-/// The std.Io for what runs outside any runtime: the acceptor's start, the
-/// waiter thread, Dart's threads and the tests. It concurrently runs
-/// nothing, and its futexes are the OS's, so its locks and events work
-/// between threads.
-var threads_io: std.Io.Threaded = .init_single_threaded;
-
-pub fn threadIo() std.Io {
-    return threads_io.io();
-}
-
 /// One per isolate, on that isolate's thread.
 pub const Reactor = struct {
     gpa: std.mem.Allocator,
     server: *Server,
     slot: u32,
-    port: dart.Dart_Port_DL,
     rt: *zio.Runtime,
     /// The connection tasks. Cancelled on destroy.
     group: std.Io.Group = .init,
@@ -96,27 +75,11 @@ pub const Reactor = struct {
     incoming: Mpsc = undefined,
     /// Exchanges a handler has not seen yet.
     ready: Fifo = .{},
-    /// Addresses of exchanges with something to tell Dart, the last
-    /// event of a hijacked connection tagged in the low bit.
-    events: std.ArrayListUnmanaged(usize) = .empty,
-    events_taken: usize = 0,
+    events: Events = .{},
     /// The last tick left ready tasks behind, so the next one must come
     /// without a wait.
     pending: bool = false,
-    waiter: std.Thread = undefined,
-    waiter_arm: std.Io.Event = .unset,
-    waiter_stop: std.atomic.Value(bool) = .init(false),
-    /// Set once the waiter is the thread a wake of the loop reaches.
-    waiter_adopted: std.Io.Event = .unset,
-    /// What the waiter waits on, the loop's host handle. Read once on the
-    /// reactor's thread: the loop's own read of it takes in backend
-    /// state that a tick writes.
-    host_handle: ?zio.os.net.fd_t = null,
-    poke: Poke = .{},
-    /// The waiter is in its poll, with `waiter_until` as its deadline in
-    /// milliseconds of loop time, or max when it has none.
-    waiter_armed: std.atomic.Value(bool) = .init(false),
-    waiter_until: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
+    waiter: Waiter = .{},
     /// Shared with the acceptor thread, which balances on it.
     connections: std.atomic.Value(u32) = .init(0),
     /// Shared with the acceptor thread, which passes over a reactor that
@@ -133,10 +96,7 @@ pub const Reactor = struct {
     /// Connections Dart queued output on that have no writer. Dart's calls
     /// run outside any task, so the next tick starts one for each.
     writers_wanted: std.DoublyLinkedList = .{},
-    /// The Date stamped on responses, and the loop time at which it is a
-    /// second old. A tick refreshes it, so a stamp is a copy.
-    date: [http_date_len]u8 = undefined,
-    date_until_ms: i64 = 0,
+    date: Date = .{},
     /// Connections that wait for input with no task, on a poll of their
     /// socket.
     parked: u32 = 0,
@@ -147,58 +107,27 @@ pub const Reactor = struct {
     resumes: Mpsc = undefined,
     /// Where Buffers come from, the server's `buffers_gpa`.
     buffers_gpa: std.mem.Allocator,
-    /// Buffers no connection holds, for the next one that needs them.
-    spare_buffers: std.SinglyLinkedList = .{},
-    spare_buffers_count: u32 = 0,
-    /// The fewest spare ones since the last trim, which no connection
-    /// needed in that time.
-    spare_buffers_low: u32 = 0,
+    spare: SparePool(Buffers) = .{},
 
     /// Buffers for a connection, from the spare ones when there are any.
     pub fn takeBuffers(self: *Reactor) !*Buffers {
-        if (self.spare_buffers.popFirst()) |node| {
-            self.spare_buffers_count -= 1;
-            self.spare_buffers_low = @min(self.spare_buffers_low, self.spare_buffers_count);
-            return @fieldParentPtr("spare", node);
-        }
-        return self.buffers_gpa.create(Buffers);
+        return self.spare.take() orelse self.buffers_gpa.create(Buffers);
     }
 
-    /// Takes back what takeBuffers gave. The last one back is the next
-    /// one out, since its pages are the ones in the cache.
     pub fn giveBuffers(self: *Reactor, buffers: *Buffers) void {
-        self.spare_buffers.prepend(&buffers.spare);
-        self.spare_buffers_count += 1;
+        self.spare.give(buffers);
     }
 
-    /// Frees the spare buffers no connection needed since the last trim,
-    /// but for `keep` of them.
     pub fn trimSpareBuffers(self: *Reactor, keep: u32) void {
-        var excess = self.spare_buffers_low -| keep;
-        while (excess > 0) : (excess -= 1) {
-            const buffers: *Buffers = @fieldParentPtr("spare", self.spare_buffers.popFirst().?);
-            self.spare_buffers_count -= 1;
-            self.buffers_gpa.destroy(buffers);
-        }
-        self.spare_buffers_low = self.spare_buffers_count;
+        self.spare.trim(keep, self, destroyBuffers);
     }
 
-    /// Frees the spare buffers, but for `keep` of them.
     pub fn freeSpareBuffersBut(self: *Reactor, keep: u32) void {
-        self.spare_buffers_low = self.spare_buffers_count;
-        self.trimSpareBuffers(keep);
+        self.spare.shrink(keep, self, destroyBuffers);
     }
 
-    pub fn refreshDate(self: *Reactor) void {
-        const now = nowMs();
-        if (now < self.date_until_ms) return;
-        const wall = @divFloor(@as(i64, @intCast(std.Io.Clock.real.now(threadIo()).nanoseconds)), std.time.ns_per_ms);
-        formatHttpDate(@divFloor(wall, 1000), &self.date);
-        self.date_until_ms = now + 1000 - @mod(wall, 1000);
-    }
-
-    pub fn pokeWaiter(self: *Reactor) void {
-        self.poke.poke();
+    fn destroyBuffers(self: *Reactor, buffers: *Buffers) void {
+        self.buffers_gpa.destroy(buffers);
     }
 
     /// Lists the connection and starts the sweeper when it is not
@@ -258,132 +187,6 @@ pub const Reactor = struct {
     }
 };
 
-/// Ends the waiter's wait before its deadline, to stop it or to re-arm
-/// it with an earlier deadline. A pipe, polled alongside the loop's
-/// handle. On Windows the handle is the completion port, which has no
-/// readiness, so the waiter dequeues one entry and posts it back, and
-/// the poke is an APC that ends that wait.
-pub const Poke = if (builtin.os.tag == .windows) struct {
-    const windows = zio.os.windows;
-
-    /// The waiter's thread, set by it before its first wait.
-    waiter: std.atomic.Value(?windows.HANDLE) = .init(null),
-
-    pub fn init(self: *Poke) bool {
-        _ = self;
-        return true;
-    }
-
-    /// A poke after this queues no APC, for the reason the pipe gives
-    /// below.
-    pub fn deinit(self: *Poke) void {
-        if (self.waiter.swap(null, .acq_rel)) |h| _ = windows.CloseHandle(h);
-    }
-
-    /// Makes the calling thread the one a poke reaches.
-    fn adopt(self: *Poke) void {
-        var h: windows.HANDLE = undefined;
-        const ok = windows.DuplicateHandle(
-            windows.GetCurrentProcess(),
-            windows.GetCurrentThread(),
-            windows.GetCurrentProcess(),
-            &h,
-            0,
-            windows.FALSE,
-            windows.DUPLICATE_SAME_ACCESS,
-        );
-        if (ok != windows.FALSE) self.waiter.store(h, .release);
-    }
-
-    fn poke(self: *Poke) void {
-        const h = self.waiter.load(.acquire) orelse return;
-        _ = windows.QueueUserAPC(nop, h, 0);
-    }
-
-    fn nop(_: windows.ULONG_PTR) callconv(.winapi) void {}
-
-    /// Waits for an entry on the port, a poke or a wake, or `timeout_ms`.
-    /// An entry is the loop's and goes back unchanged.
-    fn wait(self: *Poke, host: anytype, timeout_ms: i32) void {
-        _ = self;
-        const port: windows.HANDLE = @ptrCast(host orelse return);
-        var entries: [1]windows.OVERLAPPED_ENTRY = undefined;
-        var n: u32 = 0;
-        const ms: u32 = if (timeout_ms < 0) windows.INFINITE else @intCast(timeout_ms);
-        if (windows.GetQueuedCompletionStatusEx(port, &entries, 1, &n, ms, windows.TRUE) == windows.FALSE) return;
-        if (n == 0) return;
-        const e = entries[0];
-        _ = windows.PostQueuedCompletionStatus(port, e.dwNumberOfBytesTransferred, e.lpCompletionKey, e.lpOverlapped);
-    }
-} else struct {
-    pipe: [2]c_int = .{ -1, -1 },
-
-    pub fn init(self: *Poke) bool {
-        return libc.pipe(&self.pipe) == 0;
-    }
-
-    fn adopt(self: *Poke) void {
-        _ = self;
-    }
-
-    /// A poke after this writes to no descriptor. The loop outlives the
-    /// waiter in relic_reactor_destroy, and the end of a parked
-    /// connection pokes from it. By then another thread may have opened
-    /// a socket under the number the pipe had.
-    pub fn deinit(self: *Poke) void {
-        _ = libc.close(self.pipe[0]);
-        _ = libc.close(self.pipe[1]);
-        self.pipe = .{ -1, -1 };
-    }
-
-    pub fn poke(self: *Poke) void {
-        if (self.pipe[1] < 0) return;
-        _ = libc.write(self.pipe[1], "x", 1);
-    }
-
-    /// Polls the pipe and `host` until one is readable or `timeout_ms`
-    /// passes. No handle to wait on means a short wait, so the loop is
-    /// still looked at. poll ignores a negative fd.
-    fn wait(self: *Poke, host: anytype, timeout_ms: i32) void {
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = self.pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = host orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
-        };
-        const bounded: i32 = if (fds[1].fd < 0 and timeout_ms < 0) 10 else timeout_ms;
-        _ = std.posix.poll(&fds, bounded) catch {};
-        if (fds[0].revents != 0) {
-            var drain: [16]u8 = undefined;
-            _ = libc.read(self.pipe[0], &drain, drain.len);
-        }
-    }
-};
-
-/// Blocks on the loop's host handle until it has events or the next
-/// timer is due, then posts one message to the isolate. Armed by Dart
-/// through relic_reactor_wait each time it has nothing to do.
-pub fn waiterThread(r: *Reactor) void {
-    const loop = &r.rt.main_executor.loop;
-    r.poke.adopt();
-    loop.adoptWakeThread();
-    r.waiter_adopted.set(threadIo());
-    while (true) {
-        r.waiter_arm.waitUncancelable(threadIo());
-        r.waiter_arm.reset();
-        if (r.waiter_stop.load(.acquire)) return;
-        const until = r.waiter_until.load(.acquire);
-        const timeout: i32 = if (until == std.math.maxInt(i64))
-            -1
-        else
-            @intCast(@max(0, @min(until - nowMs(), std.math.maxInt(i32))));
-        // A wake since the last tick means work already. Otherwise a wake
-        // from now on reaches the handle.
-        if (loop.prepareHostWait()) r.poke.wait(r.host_handle, timeout);
-        r.waiter_armed.store(false, .release);
-        if (r.waiter_stop.load(.acquire)) return;
-        if (dart.Dart_PostInteger_DL) |post| _ = post(r.port, 0);
-    }
-}
-
 /// The executor of a reactor's runtime.
 pub const Executor = @FieldType(zio.Runtime, "main_executor");
 
@@ -427,7 +230,7 @@ pub fn tickWithSignalStack(executor: *Executor, wait_cap: zio.Duration) !bool {
 /// stack, where every buffer would hold a page of its own for as long as
 /// the connection lives.
 pub const Buffers = struct {
-    /// In the reactor's `spare_buffers` while no connection holds them.
+    /// In the reactor's `spare` pool while no connection holds them.
     spare: std.SinglyLinkedList.Node = .{},
     /// The socket's read buffer, or the cleartext one under TLS.
     read: [max_head]u8 = undefined,
@@ -440,9 +243,6 @@ pub const Buffers = struct {
     /// The body reader's own buffer, which the chunked decoder parses in.
     body: [16 * 1024]u8 = undefined,
 };
-
-/// How many spare buffers a reactor keeps through a quiet time.
-pub const kept_spare_buffers = 16;
 
 /// The largest response body written under the sweeper's deadline. The
 /// write timeout is an inactivity limit. One deadline for the whole
@@ -465,10 +265,6 @@ fn sweepInterval(options: Options) u32 {
 /// buffers, in milliseconds. A busy connection never waits that long, so
 /// it keeps its buffers and reads straight into them.
 const rest_after_ms = 1000;
-
-/// How often the sweeper frees the spare buffers no connection needed,
-/// in milliseconds.
-const trim_spare_ms = 1000;
 
 /// Cancels the task of every connection past its deadline, and asks
 /// every connection that has waited rest_after_ms for input to give its
@@ -513,13 +309,8 @@ pub fn stampDate(r: *Reactor, ex: *Exchange, w: *std.Io.Writer) void {
     if (at == 0) return;
     const end = at + http_date_len;
     if (ex.resp_inline_len != 0) {
-        if (end <= ex.resp_inline_len) @memcpy(w.buffer[at..end], &r.date);
+        if (end <= ex.resp_inline_len) @memcpy(w.buffer[at..end], &r.date.text);
     } else if (ex.resp_head) |head| {
-        if (end <= ex.resp_head_len) @memcpy(head[at..end], &r.date);
+        if (end <= ex.resp_head_len) @memcpy(head[at..end], &r.date.text);
     }
-}
-
-/// Loop time in milliseconds, the clock the waiter's deadline is on.
-pub fn nowMs() i64 {
-    return @divFloor(@as(i64, @intCast(zio.now().toNanoseconds())), std.time.ns_per_ms);
 }

@@ -9,7 +9,6 @@ const tls = @import("ztls");
 const abi = @import("../abi.zig");
 const http = @import("../http.zig");
 const ws = @import("../ws.zig");
-const Options = abi.Options;
 const TlsPem = abi.TlsPem;
 const BindFailure = abi.BindFailure;
 const ExchangeView = abi.ExchangeView;
@@ -17,16 +16,23 @@ const max_head = http.max_head;
 const max_discard = http.max_discard;
 const WsKind = ws.WsKind;
 
+/// What the POSIX-only tests need from libc.
+const libc = struct {
+    extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+    extern "c" fn connect(fd: c_int, addr: *const anyopaque, len: u32) c_int;
+    extern "c" fn write(fd: c_int, buf: [*]const u8, len: usize) isize;
+    extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+};
+
 const Buffers = @import("reactor.zig").Buffers;
 const Conn = @import("conn.zig").Conn;
 const DartCall = @import("../fiber.zig").DartCall;
 const Exchange = @import("conn.zig").Exchange;
-const Poke = @import("reactor.zig").Poke;
 const Reactor = @import("reactor.zig").Reactor;
 const Server = @import("server.zig").Server;
 const accept_shortages = &@import("server.zig").accept_shortages;
-const kept_spare_buffers = @import("reactor.zig").kept_spare_buffers;
-const libc = @import("reactor.zig").libc;
+const kept_spare_buffers = @import("../reactor.zig").kept_spare_buffers;
 const relic_abort = @import("../fiber.zig").relic_abort;
 const relic_alloc = @import("../fiber.zig").relic_alloc;
 const relic_finish_stream = @import("../fiber.zig").relic_finish_stream;
@@ -46,7 +52,7 @@ const relic_ws_read = @import("../fiber.zig").relic_ws_read;
 const relic_ws_send = @import("../fiber.zig").relic_ws_send;
 const relic_ws_upgrade = @import("../fiber.zig").relic_ws_upgrade;
 const sleepMs = @import("conn.zig").sleepMs;
-const threadIo = @import("reactor.zig").threadIo;
+const threadIo = @import("../reactor.zig").threadIo;
 const test_options = @import("../test_support.zig").test_options;
 const testPem = @import("../test_support.zig").testPem;
 const testPemClientAuthorities = @import("../test_support.zig").testPemClientAuthorities;
@@ -330,7 +336,7 @@ test "wait: a tick while the waiter is armed does not lose the next wake" {
     // The waiter announces its wait and parks with no deadline.
     relic_reactor_wait(r);
     sleepMs(50);
-    try std.testing.expect(r.waiter_armed.load(.acquire));
+    try std.testing.expect(r.waiter.armed.load(.acquire));
     // A tick's poll clears the announcement. The wait that ends the
     // drain turn finds the waiter armed and must restore it.
     _ = relic_reactor_tick(r, 0, &out, out.len);
@@ -338,8 +344,8 @@ test "wait: a tick while the waiter is armed does not lose the next wake" {
     // A completion finished on another loop reaches this one as a wake.
     r.rt.main_executor.loop.wake();
     var rounds: usize = 0;
-    while (r.waiter_armed.load(.acquire) and rounds < 100) : (rounds += 1) sleepMs(10);
-    try std.testing.expect(!r.waiter_armed.load(.acquire));
+    while (r.waiter.armed.load(.acquire) and rounds < 100) : (rounds += 1) sleepMs(10);
+    try std.testing.expect(!r.waiter.armed.load(.acquire));
 }
 
 test "tick: a request reaches the ready list on the caller's thread and the response goes out" {
@@ -564,7 +570,7 @@ test "events: a tick's last events reach Dart before its plain ones" {
     // another connection a plain event in between.
     const a: usize = 0x1000;
     const b: usize = 0x2000;
-    try r.events.appendSlice(r.gpa, &.{ a, b, a | 1 });
+    try r.events.list.appendSlice(r.gpa, &.{ a, b, a | 1 });
     var out: [3]usize = undefined;
     try std.testing.expectEqual(1, relic_reactor_events(r, &out, 1));
     try std.testing.expectEqual(a | 1, out[0]);
@@ -872,26 +878,6 @@ test "park: a destroy takes a parked connection down" {
     try std.testing.expectEqual(0, try client.readSome(&byte));
 }
 
-test "poke: a poke after deinit writes to no descriptor" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var poke: Poke = .{};
-    try std.testing.expect(poke.init());
-    const closed = poke.pipe;
-    poke.deinit();
-
-    // A new pipe takes the lowest free descriptors, the two just closed.
-    var reused: [2]c_int = undefined;
-    try std.testing.expectEqual(0, libc.pipe(&reused));
-    defer for (reused) |fd| {
-        _ = libc.close(fd);
-    };
-    if (!std.mem.eql(c_int, &closed, &reused)) return error.SkipZigTest;
-
-    poke.poke();
-    var fds = [_]std.posix.pollfd{.{ .fd = reused[0], .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(0, try std.posix.poll(&fds, 0));
-}
-
 test "park: a parked WebSocket ends when Dart aborts it" {
     const srv = testBind(null) orelse return error.BindFailed;
     const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
@@ -924,17 +910,17 @@ test "buffers: a trim frees the spare ones no connection needed since the last t
     for (taken) |buffers| r.giveBuffers(buffers);
     // All were in use since the last trim.
     r.trimSpareBuffers(kept_spare_buffers);
-    try std.testing.expectEqual(taken.len, r.spare_buffers_count);
+    try std.testing.expectEqual(taken.len, r.spare.count);
 
     // Three are needed, so one more than is kept was not.
     for (taken[0..3]) |*buffers| buffers.* = try r.takeBuffers();
     for (taken[0..3]) |buffers| r.giveBuffers(buffers);
     r.trimSpareBuffers(kept_spare_buffers);
-    try std.testing.expectEqual(taken.len - 1, r.spare_buffers_count);
+    try std.testing.expectEqual(taken.len - 1, r.spare.count);
 
     // None is needed.
     r.trimSpareBuffers(kept_spare_buffers);
-    try std.testing.expectEqual(kept_spare_buffers, r.spare_buffers_count);
+    try std.testing.expectEqual(kept_spare_buffers, r.spare.count);
 }
 
 const test_no_content = "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n";
@@ -956,21 +942,21 @@ test "rest: a connection that waits for a request gives its buffers back and tak
     testRespondNoContent(try testExchange(r, client, "GET / HTTP/1.1\r\nHost: t\r\n\r\n"));
     var reply: [test_no_content.len]u8 = undefined;
     try std.testing.expectEqualStrings(test_no_content, try testReceive(r, client, &reply));
-    try std.testing.expectEqual(0, r.spare_buffers_count);
+    try std.testing.expectEqual(0, r.spare.count);
 
     try testRest(r);
-    try std.testing.expectEqual(1, r.spare_buffers_count);
+    try std.testing.expectEqual(1, r.spare.count);
 
     const target = "/next";
     const v = try testExchange(r, client, "GET " ++ target ++ " HTTP/1.1\r\nHost: t\r\n\r\n");
     try std.testing.expectEqualStrings(target, v.head[v.target_off .. v.target_off + v.target_len]);
-    try std.testing.expectEqual(0, r.spare_buffers_count);
+    try std.testing.expectEqual(0, r.spare.count);
     testRespondNoContent(v);
     try std.testing.expectEqualStrings(test_no_content, try testReceive(r, client, &reply));
 
     client.hangUp();
     try testConnectionsEnd(r);
-    try std.testing.expectEqual(1, r.spare_buffers_count);
+    try std.testing.expectEqual(1, r.spare.count);
 }
 
 test "rest: a connection without its buffers ends when the peer hangs up" {
@@ -987,7 +973,7 @@ test "rest: a connection without its buffers ends when the peer hangs up" {
 
     client.hangUp();
     try testConnectionsEnd(r);
-    try std.testing.expectEqual(1, r.spare_buffers_count);
+    try std.testing.expectEqual(1, r.spare.count);
 }
 
 test "rest: a WebSocket with nothing to read gives its buffers back, and a send and a frame take them" {
@@ -1004,7 +990,7 @@ test "rest: a WebSocket with nothing to read gives its buffers back, and a send 
     // It starts without them.
     const conn: *Conn = @fieldParentPtr("node", r.conns.first.?);
     try std.testing.expectEqual(null, conn.link.?.buffers);
-    try std.testing.expectEqual(1, r.spare_buffers_count);
+    try std.testing.expectEqual(1, r.spare.count);
 
     // Dart sends while the connection is parked. The writer takes them,
     // and gives them back once it is done.
@@ -1015,7 +1001,7 @@ test "rest: a WebSocket with nothing to read gives its buffers back, and a send 
     var frame: [4]u8 = undefined;
     try std.testing.expectEqualSlices(u8, &.{ 0x81, 0x02, 'h', 'i' }, try testReceive(r, client, &frame));
     try std.testing.expectEqual(null, conn.link.?.buffers);
-    try std.testing.expectEqual(1, r.spare_buffers_count);
+    try std.testing.expectEqual(1, r.spare.count);
 
     // The peer's masked "yo", which starts the connection's task.
     try client.writeAll(&.{ 0x81, 0x82, 1, 2, 3, 4, 'y' ^ 1, 'o' ^ 2 });
@@ -1031,7 +1017,7 @@ test "rest: a WebSocket with nothing to read gives its buffers back, and a send 
     try std.testing.expectEqual(@backingInt(WsKind.text), kind);
     try std.testing.expectEqualStrings("yo", data.?[0..len]);
     relic_free(data.?, len);
-    try std.testing.expectEqual(0, r.spare_buffers_count);
+    try std.testing.expectEqual(0, r.spare.count);
 
     client.hangUp();
     try testConnectionsEnd(r);
@@ -1440,7 +1426,7 @@ test "rest: a TLS connection gives its buffers back and takes them for the next 
     try std.testing.expect(client.waiting.load(.acquire));
 
     try testRest(r);
-    try std.testing.expectEqual(1, r.spare_buffers_count);
+    try std.testing.expectEqual(1, r.spare.count);
 
     client.go.store(true, .release);
     n = 0;
