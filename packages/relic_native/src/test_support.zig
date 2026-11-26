@@ -107,10 +107,15 @@ pub const TestClient = struct {
         }
     }
 
+    /// Whether bytes, or the end of the stream, came within `ms`.
+    pub fn waitReadable(self: TestClient, ms: i32) !bool {
+        var fds = [_]net.pollfd{.{ .fd = self.fd, .events = net.POLL.IN, .revents = 0 }};
+        return try net.poll(&fds, ms) != 0;
+    }
+
     /// Reads what has arrived, without waiting for more.
     pub fn readSome(self: TestClient, buffer: []u8) !usize {
-        var fds = [_]net.pollfd{.{ .fd = self.fd, .events = net.POLL.IN, .revents = 0 }};
-        if (try net.poll(&fds, 0) == 0) return 0;
+        if (!try self.waitReadable(0)) return 0;
         return self.recv(buffer);
     }
 

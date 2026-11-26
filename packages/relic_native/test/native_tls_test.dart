@@ -866,6 +866,26 @@ void main() {
     expect(isolates, hasLength(2));
   });
 
+  test('Given a private key that is not the one the certificate names, '
+      'when a server binds with them, '
+      'then the bind throws a TlsException.', () async {
+    final tls = NativeTls.fromFiles(
+      certificateChain: 'test/certs/localhost_cert.pem',
+      privateKey: 'test/certs/client_key.pem',
+    );
+
+    await expectLater(
+      NativeAdapter.bind(InternetAddress.loopbackIPv4, tls: tls),
+      throwsA(
+        isA<TlsException>().having(
+          (e) => e.message,
+          'message',
+          contains('private key'),
+        ),
+      ),
+    );
+  });
+
   test('Given a private key file that holds a certificate, '
       'when a server binds with it, '
       'then the bind throws a TlsException', () async {
@@ -966,7 +986,7 @@ void main() {
     );
   });
 
-  group('Given a server that requires a client certificate', () {
+  group('Given a server that requires a client certificate,', () {
     setUp(() async {
       server = await serveNative(_echoUrl, tls: _mutualTls());
     });
@@ -1019,6 +1039,30 @@ void main() {
           (e) => e.toString(),
           'alert',
           contains('CERTIFICATE_EXPIRED'),
+        ),
+      );
+    });
+
+    test('when a client presents one whose issuer is not a CA, '
+        'then the connection ends with a bad certificate alert.', () async {
+      expect(
+        await _rawExchange(server!.port, name: 'noca_client'),
+        isA<TlsException>().having(
+          (e) => e.toString(),
+          'alert',
+          contains('BAD_CERTIFICATE'),
+        ),
+      );
+    });
+
+    test('when a client presents a server certificate the trusted CA signed, '
+        'then the connection ends with a bad certificate alert.', () async {
+      expect(
+        await _rawExchange(server!.port, name: 'localhost'),
+        isA<TlsException>().having(
+          (e) => e.toString(),
+          'alert',
+          contains('BAD_CERTIFICATE'),
         ),
       );
     });

@@ -1,22 +1,13 @@
 //! The state machine core's server: the shared one of src/server.zig,
-//! with a plain accept and no TLS.
+//! with libssl's TLS and a plain accept.
 
-const std = @import("std");
 const zio = @import("zio");
-const abi = @import("../abi.zig");
+const tls = @import("tls.zig");
 
 pub const Server = @import("../server.zig").Server(Core);
 
 const Core = struct {
-    /// No TLS: a bind with a PEM fails. The errors are those Server.bind
-    /// tells apart.
-    pub const Tls = struct {
-        pub fn create(_: std.mem.Allocator, _: *const abi.TlsPem) error{ TlsUnsupported, CertificateChain, PrivateKey, ClientAuthorities, Password }!*Tls {
-            return error.TlsUnsupported;
-        }
-
-        pub fn destroy(_: *Tls, _: std.mem.Allocator) void {}
-    };
+    pub const Tls = tls.Context;
     pub const Extra = struct {};
 
     pub fn runtimeOptions(_: *Server) zio.RuntimeOptions {

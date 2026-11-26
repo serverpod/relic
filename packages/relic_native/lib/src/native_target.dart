@@ -147,6 +147,7 @@ Future<void> zigBuild({
     if (core != null) '-Dcore=$core',
     '--release=fast',
     '-Dstrip=true',
+    '-Dtests=false',
     '-p',
     prefix.toFilePath(),
     if (cacheRoot != null) ...[
