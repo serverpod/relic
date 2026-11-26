@@ -106,8 +106,9 @@ and router, and both pass the same conformance suite. The differences:
 
 - Throughput and tail latency. On a plaintext route the native adapter
   answers several times the requests per second of `relic_io` on one
-  isolate, and its p99 under load is lower, since parsing and keep-alive
-  run on native threads while the isolate is busy.
+  isolate, and its p99 under load is lower. The parsing, the keep-alive
+  handling and the socket I/O take less of the isolate's time in native
+  code.
 - TLS. Both terminate it. `relic_io` uses a `SecurityContext` and speaks
   TLS 1.2 and 1.3. `relic_native` takes PEM through `NativeTls` and speaks
   TLS 1.3 only.
