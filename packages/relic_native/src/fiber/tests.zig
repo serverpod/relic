@@ -47,18 +47,10 @@ const relic_ws_send = @import("../fiber.zig").relic_ws_send;
 const relic_ws_upgrade = @import("../fiber.zig").relic_ws_upgrade;
 const sleepMs = @import("conn.zig").sleepMs;
 const threadIo = @import("reactor.zig").threadIo;
-
-const test_options: Options = .{
-    .reactor_capacity = 4,
-    .backlog = 16,
-    .max_connections = 0,
-    .max_inline_body = 1 << 20,
-    .idle_timeout_ms = 0,
-    .header_timeout_ms = 0,
-    .body_timeout_ms = 0,
-    .write_timeout_ms = 0,
-    .v6_only = false,
-};
+const test_options = @import("../test_support.zig").test_options;
+const testPem = @import("../test_support.zig").testPem;
+const testPemClientAuthorities = @import("../test_support.zig").testPemClientAuthorities;
+const testPemPassword = @import("../test_support.zig").testPemPassword;
 
 /// A plain server on a free loopback port, as most tests bind one.
 fn testBind(group: ?[*:0]const u8) ?*Server {
@@ -1270,35 +1262,6 @@ const test_legacy_key = @import("test_certs").legacy_key;
 const test_rsa_chain = @import("test_certs").rsa_chain;
 const test_rsa_pkcs1_key = @import("test_certs").rsa_pkcs1_key;
 const test_rsa_legacy_key = @import("test_certs").rsa_legacy_key;
-
-fn testPem(chain: []const u8, key: []const u8) TlsPem {
-    return .{
-        .certificate_chain = chain.ptr,
-        .certificate_chain_len = chain.len,
-        .private_key = key.ptr,
-        .private_key_len = key.len,
-        .password = null,
-        .password_len = 0,
-        .client_authorities = null,
-        .client_authorities_len = 0,
-    };
-}
-
-fn testPemClientAuthorities(authorities: []const u8) TlsPem {
-    var pem = testPem(test_chain, test_key);
-    pem.client_authorities = authorities.ptr;
-    pem.client_authorities_len = authorities.len;
-    return pem;
-}
-
-fn testPemPassword(chain: []const u8, key: []const u8, password: ?[]const u8) TlsPem {
-    var pem = testPem(chain, key);
-    if (password) |p| {
-        pem.password = p.ptr;
-        pem.password_len = p.len;
-    }
-    return pem;
-}
 
 test "tls: an encrypted key binds with its password" {
     var failure: BindFailure = undefined;
