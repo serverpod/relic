@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const zio = @import("zio");
 const tls = @import("ztls");
 const abi = @import("../abi.zig");
 const http = @import("../http.zig");
@@ -51,9 +50,10 @@ const relic_write_chunk = @import("../fiber.zig").api.relic_write_chunk;
 const relic_ws_read = @import("../fiber.zig").api.relic_ws_read;
 const relic_ws_send = @import("../fiber.zig").api.relic_ws_send;
 const relic_ws_upgrade = @import("../fiber.zig").api.relic_ws_upgrade;
-const sleepMs = @import("conn.zig").sleepMs;
 const threadIo = @import("../reactor.zig").threadIo;
 const test_options = @import("../test_support.zig").test_options;
+const TestClient = @import("../test_support.zig").TestClient;
+const sleepMs = @import("../test_support.zig").sleepMs;
 const testPem = @import("../test_support.zig").testPem;
 const testPemClientAuthorities = @import("../test_support.zig").testPemClientAuthorities;
 const testPemPassword = @import("../test_support.zig").testPemPassword;
@@ -272,60 +272,6 @@ test "attach: a refused attach leaks no file descriptors" {
 
     try std.testing.expectEqual(before, openFdCount());
 }
-
-/// A blocking plain-text client on zio's socket calls, which Winsock and
-/// Wine serve where Zig's std.Io does not. The test thread drives it
-/// between ticks.
-const TestClient = struct {
-    const net = zio.os.net;
-
-    fd: net.fd_t,
-
-    fn connect(port: u16) !TestClient {
-        const fd = try net.socket(.ipv4, .stream, .tcp, .{ .nonblocking = false });
-        errdefer net.close(fd);
-        const address = zio.net.IpAddress.initIp4(.{ 127, 0, 0, 1 }, port);
-        try net.connect(fd, &address.any, @sizeOf(net.sockaddr.in));
-        return .{ .fd = fd };
-    }
-
-    fn close(self: TestClient) void {
-        net.close(self.fd);
-    }
-
-    /// Ends the connection as a peer that hangs up, and leaves the
-    /// descriptor to `close`.
-    fn hangUp(self: TestClient) void {
-        net.shutdown(self.fd, .both) catch {};
-    }
-
-    fn writeAll(self: TestClient, bytes: []const u8) !void {
-        var sent: usize = 0;
-        while (sent < bytes.len) {
-            const rest = bytes[sent..];
-            var buffers = [_]net.iovec_const{
-                if (builtin.os.tag == .windows)
-                    .{ .len = @intCast(rest.len), .buf = @constCast(rest.ptr) }
-                else
-                    .{ .base = rest.ptr, .len = rest.len },
-            };
-            sent += try net.send(self.fd, &buffers, .{});
-        }
-    }
-
-    /// Reads what has arrived, without waiting for more.
-    fn readSome(self: TestClient, buffer: []u8) !usize {
-        var fds = [_]net.pollfd{.{ .fd = self.fd, .events = net.POLL.IN, .revents = 0 }};
-        if (try net.poll(&fds, 0) == 0) return 0;
-        var buffers = [_]net.iovec{
-            if (builtin.os.tag == .windows)
-                .{ .len = @intCast(buffer.len), .buf = buffer.ptr }
-            else
-                .{ .base = buffer.ptr, .len = buffer.len },
-        };
-        return try net.recv(self.fd, &buffers, .{});
-    }
-};
 
 test "wait: a tick while the waiter is armed does not lose the next wake" {
     const srv = testBind(null) orelse return error.BindFailed;

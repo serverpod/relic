@@ -44,7 +44,6 @@ const millis = @import("reactor.zig").millis;
 const nowMs = @import("../reactor.zig").nowMs;
 const stampDate = @import("reactor.zig").stampDate;
 const swept_write_max = @import("reactor.zig").swept_write_max;
-const threadIo = @import("../reactor.zig").threadIo;
 
 /// How long a close frame this side sent waits for the peer's answer
 /// before the connection ends anyway.
@@ -462,11 +461,6 @@ fn inactivity(ms: u32) std.Io.Timeout {
 /// A deadline `ms` from now, or none for 0.
 fn deadline(io: std.Io, ms: u32) std.Io.Timeout {
     return if (ms == 0) .none else millis(ms).toDeadline(io);
-}
-
-/// A sleep for the tests.
-pub fn sleepMs(ms: u32) void {
-    threadIo().sleep(.fromMilliseconds(ms), .awake) catch {};
 }
 
 /// One connection's byte streams. HTTP is read from `reader` and written
