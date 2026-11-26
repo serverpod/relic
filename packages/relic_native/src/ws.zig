@@ -215,24 +215,29 @@ pub fn unmask(data: []u8, mask: [4]u8) void {
     for (data[i..], i..) |*b, k| b.* ^= mask[k & 3];
 }
 
-/// Writes a server frame. Never masked (RFC 6455 5.1), with the length in
-/// the fewest bytes that hold it, and RSV1 set for a compressed payload.
+/// The head of a server frame with a payload of `len` bytes, at the front
+/// of `out`. Never masked (RFC 6455 5.1), with the length in the fewest
+/// bytes that hold it, and RSV1 set for a compressed payload.
+pub fn frameHead(out: *[10]u8, opcode: WsOpcode, len: usize, rsv1: bool) []const u8 {
+    out[0] = 0x80 | @as(u8, if (rsv1) 0x40 else 0) | @as(u8, @backingInt(opcode));
+    if (len < 126) {
+        out[1] = @intCast(len);
+        return out[0..2];
+    }
+    if (len <= 0xffff) {
+        out[1] = 126;
+        std.mem.writeInt(u16, out[2..4], @intCast(len), .big);
+        return out[0..4];
+    }
+    out[1] = 127;
+    std.mem.writeInt(u64, out[2..10], len, .big);
+    return out[0..10];
+}
+
+/// Writes a server frame, its frameHead and then its payload.
 pub fn writeFrame(w: *std.Io.Writer, opcode: WsOpcode, payload: []const u8, rsv1: bool) !void {
     var head: [10]u8 = undefined;
-    head[0] = 0x80 | @as(u8, if (rsv1) 0x40 else 0) | @as(u8, @backingInt(opcode));
-    var n: usize = 2;
-    if (payload.len < 126) {
-        head[1] = @intCast(payload.len);
-    } else if (payload.len <= 0xffff) {
-        head[1] = 126;
-        std.mem.writeInt(u16, head[2..4], @intCast(payload.len), .big);
-        n = 4;
-    } else {
-        head[1] = 127;
-        std.mem.writeInt(u64, head[2..10], payload.len, .big);
-        n = 10;
-    }
-    try w.writeAll(head[0..n]);
+    try w.writeAll(frameHead(&head, opcode, payload.len, rsv1));
     try w.writeAll(payload);
 }
 
