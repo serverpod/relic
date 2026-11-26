@@ -25,11 +25,11 @@ pub const Head = std.http.Server.Request.Head;
 pub const ParsedHead = struct { head: Head, count: u32, host_slot: i32 };
 
 /// Parses the head that HeadScan split into `lines`, copies it into
-/// `head_copy` and fills `slots` with where each header field sits in it.
+/// `head_copy` when one is given, and fills `slots` with where each header
+/// field sits in it.
 ///
-/// The head lives in the reader buffer, which the body read reuses, so
-/// the copy is what Dart gets. Offsets computed against the original
-/// hold for the copy.
+/// A head that lives in a reader buffer the body read reuses goes to Dart
+/// as the copy. Offsets computed against the original hold for the copy.
 ///
 /// Every line must end in CRLF, the head in an empty line, and every
 /// field line must hold a colon and start with neither space nor tab
@@ -46,7 +46,7 @@ pub const ParsedHead = struct { head: Head, count: u32, host_slot: i32 };
 /// this to. That parser is not used. It splits the head with a two-byte
 /// sequence search and compares every field name against six names,
 /// which sampled at four percent of the isolate.
-pub fn parseHead(bytes: []const u8, lines: []const Line, head_copy: []u8, slots: []HeaderSlot) ParseHeadError!ParsedHead {
+pub fn parseHead(bytes: []const u8, lines: []const Line, head_copy: ?[]u8, slots: []HeaderSlot) ParseHeadError!ParsedHead {
     if (!std.mem.endsWith(u8, bytes, "\r\n\r\n")) return error.MalformedHead;
     const count = lines.len;
     var head: Head = undefined;
@@ -131,7 +131,7 @@ pub fn parseHead(bytes: []const u8, lines: []const Line, head_copy: []u8, slots:
         // faulty, so the connection closes after it (RFC 9112 6.1).
         .@"HTTP/1.0" => keep_alive_option and !transfer_encoded,
     };
-    @memcpy(head_copy[0..bytes.len], bytes);
+    if (head_copy) |copy| @memcpy(copy[0..bytes.len], bytes);
     return .{ .head = head, .count = n, .host_slot = host_slot };
 }
 
