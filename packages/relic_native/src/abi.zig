@@ -52,8 +52,8 @@ pub const BindFailure = enum(u8) {
     /// The chain has no certificate, or one that is expired, unreadable or
     /// shares a subject with another.
     certificate_chain = 2,
-    /// Not a PKCS#8, SEC 1 or PKCS#1 key of a kind ztls signs with, or
-    /// one encrypted in a form pem_key.zig does not read.
+    /// Not a PKCS#8, SEC 1 or PKCS#1 key of a kind the core's TLS library
+    /// signs with, or one encrypted in a form pem_key.zig does not read.
     private_key = 3,
     /// The client authorities hold no certificate, or one that is expired,
     /// unreadable, not a CA or shares a subject with another.

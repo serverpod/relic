@@ -304,9 +304,9 @@ final class NativeAdapter implements Adapter {
         ),
         _BindFailure.privateKey => const io.TlsException(
           'relic_native: the private key is not a PKCS#8, SEC 1 or PKCS#1 key '
-          'of a kind ztls signs with, or is encrypted in a form other than '
-          'PBES2 with PBKDF2 and AES-128-CBC or AES-256-CBC, or DEK-Info with '
-          'those ciphers',
+          'of a kind the TLS library signs with, or is encrypted in a form '
+          'other than PBES2 with PBKDF2 and AES-128-CBC or AES-256-CBC, or '
+          'DEK-Info with those ciphers',
         ),
         _BindFailure.password => const io.TlsException(
           'relic_native: the private key is encrypted and the password is '
