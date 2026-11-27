@@ -59,20 +59,14 @@ pub const ParsedHead = struct { head: Head, count: u32, host_slot: i32 };
 /// which sampled at four percent of the isolate.
 pub fn parseHead(bytes: []const u8, lines: []const Line, head_copy: ?[]u8, slots: []HeaderSlot) ParseHeadError!ParsedHead {
     if (!std.mem.endsWith(u8, bytes, "\r\n\r\n")) return error.MalformedHead;
-    const count = lines.len;
-    var head: Head = undefined;
+    if (lines.len == 0) return error.MalformedHead;
+    var head = try parseRequestLine(bytes[lines[0].start..lines[0].end]);
     var n: u32 = 0;
     var host_slot: i32 = -1;
-    var transfer_encoded = false;
-    var close_option = false;
-    var keep_alive_option = false;
-    for (lines[0..count], 0..) |ln, li| {
+    var framing: Framing = .{};
+    for (lines[1..]) |ln| {
         const line_start: usize = ln.start;
         const line = bytes[ln.start..ln.end];
-        if (li == 0) {
-            head = try parseRequestLine(line);
-            continue;
-        }
         if (line.len == 0) continue;
         if (line[0] == ' ' or line[0] == '\t') return error.MalformedHead;
         if (ln.colon == Line.no_colon) return error.MalformedHead;
@@ -99,31 +93,13 @@ pub fn parseHead(bytes: []const u8, lines: []const Line, head_copy: ?[]u8, slots
                 if (host_slot >= 0) return error.MalformedHead;
                 host_slot = @intCast(n);
             },
-            header_names.expect => head.expect = value,
-            header_names.connection => {
-                close_option = close_option or connectionHas(value, "close");
-                keep_alive_option = keep_alive_option or connectionHas(value, "keep-alive");
-            },
-            header_names.content_type => {
-                // A second Content-Type gets a 400. A filter in front and
-                // this server could otherwise read the body as different
-                // types, as in CVE-2023-38199.
-                if (head.content_type != null) return error.MalformedHead;
-                head.content_type = value;
-            },
-            header_names.content_length => {
-                if (head.content_length != null) return error.MalformedHead;
-                head.content_length = parseContentLength(value) orelse return error.MalformedHead;
-            },
-            header_names.content_encoding => {
-                if (head.transfer_compression != .identity) return error.MalformedHead;
-                head.transfer_compression = std.http.ContentEncoding.fromString(std.mem.trim(u8, value, " ")) orelse
-                    return error.MalformedHead;
-            },
-            header_names.transfer_encoding => {
-                transfer_encoded = true;
-                try parseTransferEncoding(&head, value);
-            },
+            header_names.expect,
+            header_names.connection,
+            header_names.content_type,
+            header_names.content_length,
+            header_names.content_encoding,
+            header_names.transfer_encoding,
+            => try readFraming(&head, &framing, id, value),
             else => {},
         }
         n += 1;
@@ -134,16 +110,57 @@ pub fn parseHead(bytes: []const u8, lines: []const Line, head_copy: ?[]u8, slots
     // Transfer-Encoding beside Content-Length gets a 400 (RFC 9112 6.3).
     // A proxy in front and this server could otherwise frame the body
     // differently, which is request smuggling.
-    if (transfer_encoded and head.content_length != null) return error.MalformedHead;
+    if (framing.transfer_encoded and head.content_length != null) return error.MalformedHead;
     // Every Connection line counts, and close wins (RFC 9112 9.3).
-    head.keep_alive = !close_option and switch (head.version) {
+    head.keep_alive = !framing.close_option and switch (head.version) {
         .@"HTTP/1.1" => true,
         // Framing of an HTTP/1.0 message with Transfer-Encoding counts as
         // faulty, so the connection closes after it (RFC 9112 6.1).
-        .@"HTTP/1.0" => keep_alive_option and !transfer_encoded,
+        .@"HTTP/1.0" => framing.keep_alive_option and !framing.transfer_encoded,
     };
     if (head_copy) |copy| @memcpy(copy[0..bytes.len], bytes);
     return .{ .head = head, .count = n, .host_slot = host_slot };
+}
+
+/// What parseHead gathers from the header lines that frame the message.
+const Framing = struct {
+    transfer_encoded: bool = false,
+    close_option: bool = false,
+    keep_alive_option: bool = false,
+};
+
+/// Reads one of the header lines that frame the message into `head` and
+/// `framing`. Out of parseHead's loop, whose every line pays for the
+/// registers these take.
+noinline fn readFraming(head: *Head, framing: *Framing, id: i32, value: []const u8) ParseHeadError!void {
+    switch (id) {
+        header_names.expect => head.expect = value,
+        header_names.connection => {
+            framing.close_option = framing.close_option or connectionHas(value, "close");
+            framing.keep_alive_option = framing.keep_alive_option or connectionHas(value, "keep-alive");
+        },
+        header_names.content_type => {
+            // A second Content-Type gets a 400. A filter in front and
+            // this server could otherwise read the body as different
+            // types, as in CVE-2023-38199.
+            if (head.content_type != null) return error.MalformedHead;
+            head.content_type = value;
+        },
+        header_names.content_length => {
+            if (head.content_length != null) return error.MalformedHead;
+            head.content_length = parseContentLength(value) orelse return error.MalformedHead;
+        },
+        header_names.content_encoding => {
+            if (head.transfer_compression != .identity) return error.MalformedHead;
+            head.transfer_compression = std.http.ContentEncoding.fromString(std.mem.trim(u8, value, " ")) orelse
+                return error.MalformedHead;
+        },
+        header_names.transfer_encoding => {
+            framing.transfer_encoded = true;
+            try parseTransferEncoding(head, value);
+        },
+        else => unreachable,
+    }
 }
 
 /// The index of `method` in `_methods` of lib/src/native_adapter.dart, or
