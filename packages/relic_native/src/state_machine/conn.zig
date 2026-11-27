@@ -861,8 +861,8 @@ pub const Conn = struct {
         c.schedule();
         // The request is work from its first byte, which the stats count
         // as active.
-        _ = c.reactor.shared.idle.fetchSub(1, .monotonic);
-        _ = c.reactor.shared.active.fetchAdd(1, .monotonic);
+        reactor_mod.adjust(&c.reactor.shared.idle, -1);
+        reactor_mod.adjust(&c.reactor.shared.active, 1);
         c.counted_active = true;
     }
 
@@ -2175,8 +2175,8 @@ pub const Conn = struct {
     fn countWaiting(c: *Conn) void {
         if (!c.counted_active) return;
         c.counted_active = false;
-        _ = c.reactor.shared.active.fetchSub(1, .monotonic);
-        _ = c.reactor.shared.idle.fetchAdd(1, .monotonic);
+        reactor_mod.adjust(&c.reactor.shared.active, -1);
+        reactor_mod.adjust(&c.reactor.shared.idle, 1);
     }
 
     fn freeResponse(c: *Conn) void {
@@ -2351,7 +2351,7 @@ pub const Conn = struct {
             c.freeInbound();
             c.giveBuffers();
         }
-        _ = r.shared.idle.fetchSub(1, .monotonic);
+        reactor_mod.adjust(&r.shared.idle, -1);
         _ = r.shared.connections.fetchSub(1, .monotonic);
         c.socket_gone = true;
         r.detach(c);

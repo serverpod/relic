@@ -86,6 +86,8 @@ fn ConnFifo(comptime field: []const u8) type {
     };
 }
 
+pub const adjust = @import("../server.zig").adjust;
+
 pub const Reactor = struct {
     gpa: std.mem.Allocator,
     server: *Server,
@@ -214,7 +216,7 @@ pub const Reactor = struct {
             self.gpa.destroy(c);
             return self.refuse(stream);
         };
-        _ = self.shared.idle.fetchAdd(1, .monotonic);
+        adjust(&self.shared.idle, 1);
         c.start(now);
     }
 
