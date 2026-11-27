@@ -28,6 +28,7 @@ const HeaderSlot = abi.HeaderSlot;
 const TickResult = abi.TickResult;
 const Server = server.Server;
 const Incoming = @import("../server.zig").Incoming;
+const Node = @import("../mpsc.zig").Node;
 const Shared = @import("../server.zig").Shared;
 
 /// What a connection reads, parses and writes in while it has a request
@@ -197,27 +198,24 @@ pub const Reactor = struct {
 
     /// Starts a connection for every socket the acceptor handed over.
     fn takeIncoming(self: *Reactor, now: i64) void {
-        while (self.shared.incoming.pop()) |node| {
-            const inc: *Incoming = @fieldParentPtr("node", node);
-            const stream = inc.stream;
-            self.gpa.destroy(inc);
-            if (builtin.os.tag == .windows and !self.bindToPort(stream)) {
-                self.refuse(stream);
-                continue;
-            }
-            const c = self.gpa.create(Conn) catch {
-                self.refuse(stream);
-                continue;
-            };
-            c.* = .{ .reactor = self, .stream = stream };
-            self.attach(c) catch {
-                self.gpa.destroy(c);
-                self.refuse(stream);
-                continue;
-            };
-            _ = self.shared.idle.fetchAdd(1, .monotonic);
-            c.start(now);
-        }
+        while (self.shared.incoming.pop()) |node| self.admit(node, now);
+    }
+
+    /// Starts a connection on one the acceptor handed over. Out of line:
+    /// a tick takes new connections far less often than it runs.
+    noinline fn admit(self: *Reactor, node: *Node, now: i64) void {
+        const inc: *Incoming = @fieldParentPtr("node", node);
+        const stream = inc.stream;
+        self.gpa.destroy(inc);
+        if (builtin.os.tag == .windows and !self.bindToPort(stream)) return self.refuse(stream);
+        const c = self.gpa.create(Conn) catch return self.refuse(stream);
+        c.* = .{ .reactor = self, .stream = stream };
+        self.attach(c) catch {
+            self.gpa.destroy(c);
+            return self.refuse(stream);
+        };
+        _ = self.shared.idle.fetchAdd(1, .monotonic);
+        c.start(now);
     }
 
     /// Binds an accepted socket to the loop's completion port, on IOCP,

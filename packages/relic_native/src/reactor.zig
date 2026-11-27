@@ -99,6 +99,13 @@ pub const Date = struct {
 
     pub fn refresh(self: *Date, now_ms: i64) void {
         if (now_ms < self.until_ms) return;
+        self.update(now_ms);
+    }
+
+    /// Formats `text` anew, once a second. Out of line: its formatting
+    /// takes more registers and stack than the tick that checks the time.
+    noinline fn update(self: *Date, now_ms: i64) void {
+        @branchHint(.cold);
         const wall = @divFloor(@as(i64, @intCast(std.Io.Clock.real.now(threadIo()).nanoseconds)), std.time.ns_per_ms);
         http.formatHttpDate(@divFloor(wall, 1000), &self.text);
         self.until_ms = now_ms + 1000 - @mod(wall, 1000);
