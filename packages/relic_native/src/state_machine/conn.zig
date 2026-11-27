@@ -884,7 +884,9 @@ pub const Conn = struct {
         const r = c.reactor;
         const buffers = c.buffers.?;
         const options = r.server.options;
-        const parsed = http.parseHead(head, c.scan.lines[0..c.scan.count], null, &buffers.slots) catch |err| return switch (err) {
+        // A call of its own keeps the header loop's registers and spills
+        // out of this frame.
+        const parsed = @call(.never_inline, http.parseHead, .{ head, c.scan.lines[0..c.scan.count], null, &buffers.slots }) catch |err| return switch (err) {
             error.TooManyHeaders => c.statusAndClose("431 Request Header Fields Too Large"),
             error.MalformedHead => c.statusAndClose("400 Bad Request"),
         };
@@ -896,10 +898,7 @@ pub const Conn = struct {
         // the stream to be read as the next head.
         if (declared) {
             if (req.expect) |expect| {
-                if (!std.mem.eql(u8, expect, "100-continue")) return c.statusAndClose("417 Expectation Failed");
-                c.seg_continue = .{ .parts = .{ "HTTP/1.1 100 Continue\r\n\r\n", &.{}, &.{} } };
-                c.pushSeg(&c.seg_continue);
-                c.flush(now);
+                if (!c.answerExpect(expect, now)) return;
             }
         }
         const stream_body = chunked or (content_length != null and content_length.? > options.max_inline_body);
@@ -927,19 +926,42 @@ pub const Conn = struct {
         };
         const body_start = c.rpos + @as(u32, @intCast(head.len));
         c.next_pos = body_start;
-        if (stream_body) {
-            if (r.stop) return c.statusAndClose("503 Service Unavailable");
-            c.body = if (chunked) .{ .chunked = .{} } else .{ .length = content_length.? };
-            c.body_pos = body_start;
-            c.pumping = true;
-            c.pump_failed = false;
-            c.handOut();
-            return c.pumpBody(now);
-        }
+        if (stream_body) return c.startStreamedBody(chunked, content_length, body_start, now);
         const length = content_length orelse 0;
         if (length == 0) return c.handOut();
-        // The bytes of the body that came with the head, then the rest
-        // straight into the store.
+        c.startInlineBody(length, body_start, now);
+    }
+
+    /// Answers a request's Expect header: 100 Continue for 100-continue,
+    /// 417 and a close for anything else, which this returns false for.
+    noinline fn answerExpect(c: *Conn, expect: []const u8, now: i64) bool {
+        if (!std.mem.eql(u8, expect, "100-continue")) {
+            c.statusAndClose("417 Expectation Failed");
+            return false;
+        }
+        c.seg_continue = .{ .parts = .{ "HTTP/1.1 100 Continue\r\n\r\n", &.{}, &.{} } };
+        c.pushSeg(&c.seg_continue);
+        c.flush(now);
+        return true;
+    }
+
+    /// Hands out a request whose body streams to Dart as it arrives.
+    noinline fn startStreamedBody(c: *Conn, chunked: bool, content_length: ?u64, body_start: u32, now: i64) void {
+        if (c.reactor.stop) return c.statusAndClose("503 Service Unavailable");
+        c.body = if (chunked) .{ .chunked = .{} } else .{ .length = content_length.? };
+        c.body_pos = body_start;
+        c.pumping = true;
+        c.pump_failed = false;
+        c.handOut();
+        c.pumpBody(now);
+    }
+
+    /// Reads a body of `length` bytes whole before Dart gets the request:
+    /// the bytes that came with the head, then the rest straight into the
+    /// store.
+    noinline fn startInlineBody(c: *Conn, length: u64, body_start: u32, now: i64) void {
+        const r = c.reactor;
+        const options = r.server.options;
         c.body_store.clearRetainingCapacity();
         _ = c.body_store.addManyAsSlice(r.gpa, @intCast(length)) catch return c.close();
         c.next_pos = body_start;
@@ -2172,6 +2194,7 @@ pub const Conn = struct {
     /// Answers with a status to a peer that may still be sending, then
     /// closes the way a lingering close does.
     fn statusAndClose(c: *Conn, comptime status: []const u8) void {
+        @branchHint(.cold);
         const text = "HTTP/1.1 " ++ status ++ "\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
         c.rx_at = 0;
         c.aux_at = 0;
