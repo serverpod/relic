@@ -39,6 +39,7 @@ const Fifo = @import("reactor.zig").Fifo;
 const Node = @import("../mpsc.zig").Node;
 const Reactor = @import("reactor.zig").Reactor;
 const Task = @import("reactor.zig").Task;
+const adjust = @import("../server.zig").adjust;
 const dart_bytes = @import("../server.zig").dart_bytes;
 const millis = @import("reactor.zig").millis;
 const nowMs = @import("../reactor.zig").nowMs;
@@ -227,7 +228,7 @@ pub fn handleConn(r: *Reactor, stream: zio.net.Stream) void {
         return stream.close();
     };
     c.* = .{ .reactor = r, .stream = stream, .conn = .{ .task = r.rt.main_executor.current_task.? } };
-    _ = r.shared.idle.fetchAdd(1, .monotonic);
+    adjust(&r.shared.idle, 1);
     r.addConn(&c.conn);
     openConn(c) catch |err| {
         switch (err) {
@@ -330,8 +331,8 @@ fn endConn(c: *Connection) void {
         c.ex.ws_message.deinit(dart_bytes);
         if (c.ex.ws_inflater) |*inflater| inflater.deinit();
         c.ex.ws_inflated.deinit(dart_bytes);
-        _ = r.shared.active.fetchSub(1, .monotonic);
-        _ = r.shared.idle.fetchAdd(1, .monotonic);
+        adjust(&r.shared.active, -1);
+        adjust(&r.shared.idle, 1);
     }
     if (c.linked) {
         c.link.deinit(r.gpa, !r.destroying);
@@ -340,7 +341,7 @@ fn endConn(c: *Connection) void {
     r.conns.remove(&c.conn.node);
     c.body_store.deinit(r.gpa);
     c.stream.close();
-    _ = r.shared.idle.fetchSub(1, .monotonic);
+    adjust(&r.shared.idle, -1);
     _ = r.shared.connections.fetchSub(1, .monotonic);
     r.gpa.destroy(c);
 }
@@ -909,11 +910,11 @@ fn openConn(c: *Connection) !void {
         conn.arm(options.header_timeout_ms);
         // The handshake is work, which the stats count as active, as they
         // do a head.
-        _ = r.shared.idle.fetchSub(1, .monotonic);
-        _ = r.shared.active.fetchAdd(1, .monotonic);
+        adjust(&r.shared.idle, -1);
+        adjust(&r.shared.active, 1);
         defer {
-            _ = r.shared.active.fetchSub(1, .monotonic);
-            _ = r.shared.idle.fetchAdd(1, .monotonic);
+            adjust(&r.shared.active, -1);
+            adjust(&r.shared.idle, 1);
         }
         // A TLS record opens with its content type, a byte under 32.
         // Anything else is plain HTTP, or nothing a handshake would
@@ -980,12 +981,12 @@ fn serveRequests(c: *Connection) !void {
             else => return err,
         };
         conn.disarm();
-        _ = r.shared.idle.fetchSub(1, .monotonic);
-        _ = r.shared.active.fetchAdd(1, .monotonic);
+        adjust(&r.shared.idle, -1);
+        adjust(&r.shared.active, 1);
         // A connection Dart took over counts as active until its end.
         defer if (c.phase == .request) {
-            _ = r.shared.active.fetchSub(1, .monotonic);
-            _ = r.shared.idle.fetchAdd(1, .monotonic);
+            adjust(&r.shared.active, -1);
+            adjust(&r.shared.idle, 1);
         };
 
         const index = parseHead(head, lines[0..scan.count], &buffers.head_copy, &buffers.slots) catch |err| switch (err) {

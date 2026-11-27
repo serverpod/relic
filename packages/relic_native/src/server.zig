@@ -69,6 +69,13 @@ pub const Shared = struct {
     idle: std.atomic.Value(u32) = .init(0),
 };
 
+/// Adds `delta` to a count of `Shared` that only its reactor's thread
+/// writes: a plain load and store, as the acceptor and Dart's stats calls
+/// only read it.
+pub fn adjust(count: *std.atomic.Value(u32), delta: i32) void {
+    count.store(count.load(.monotonic) +% @as(u32, @bitCast(delta)), .monotonic);
+}
+
 /// The server of a core, which gives:
 ///
 /// - `Tls`, what the connections of an HTTPS server authenticate with,
