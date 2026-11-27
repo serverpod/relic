@@ -132,6 +132,36 @@ pub const TestClient = struct {
     }
 };
 
+/// A peer on a thread of its own that sends `request` once it has read
+/// `reply_len` bytes from `client`.
+pub const FollowUpClient = struct {
+    client: TestClient,
+    reply_len: usize,
+    request: []const u8,
+    err: ?anyerror = null,
+
+    pub fn start(self: *FollowUpClient) !std.Thread {
+        return std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *FollowUpClient) void {
+        self.followUp() catch |err| {
+            self.err = err;
+        };
+    }
+
+    fn followUp(self: *FollowUpClient) !void {
+        var reply: [256]u8 = undefined;
+        var total: usize = 0;
+        while (total < self.reply_len) {
+            const n = try self.client.recv(reply[0..@min(reply.len, self.reply_len - total)]);
+            if (n == 0) return error.EndOfStream;
+            total += n;
+        }
+        try self.client.writeAll(self.request);
+    }
+};
+
 pub fn sleepMs(ms: u32) void {
     threadIo().sleep(.fromMilliseconds(ms), .awake) catch {};
 }

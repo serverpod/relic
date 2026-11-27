@@ -52,6 +52,7 @@ const relic_ws_send = @import("../fiber.zig").api.relic_ws_send;
 const relic_ws_upgrade = @import("../fiber.zig").api.relic_ws_upgrade;
 const threadIo = @import("../reactor.zig").threadIo;
 const test_options = @import("../test_support.zig").test_options;
+const FollowUpClient = @import("../test_support.zig").FollowUpClient;
 const TestClient = @import("../test_support.zig").TestClient;
 const sleepMs = @import("../test_support.zig").sleepMs;
 const testPem = @import("../test_support.zig").testPem;
@@ -346,6 +347,70 @@ test "tick: a request reaches the ready list on the caller's thread and the resp
     }
     try std.testing.expectEqual(0, r.shared.idle.load(.monotonic));
     try std.testing.expectEqual(0, r.shared.connections.load(.monotonic));
+}
+
+test "tick: a tick that waits sends Dart's response first, and the request that follows ends the wait" {
+    const srv = testBind(null) orelse return error.BindFailed;
+    const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(relic_server_port(srv));
+    try client.writeAll("GET /a HTTP/1.1\r\nHost: t\r\n\r\n");
+    var out: [4]*ExchangeView = undefined;
+    var n: u32 = 0;
+    var rounds: usize = 0;
+    while (n == 0 and rounds < 200) : (rounds += 1) {
+        n = relic_reactor_tick(r, 10_000, &out, out.len).count;
+    }
+    try std.testing.expectEqual(1, n);
+    const head = "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n";
+    const buf = relic_alloc(head.len).?;
+    @memcpy(buf[0..head.len], head);
+    relic_respond(out[0], buf, head.len, head.len, null, 0, false);
+
+    // The peer asks for /b once it has read the response to /a, so a tick
+    // that held the response back would wait its two seconds out. A tick
+    // that reports work left has not waited.
+    var peer: FollowUpClient = .{
+        .client = client,
+        .reply_len = head.len,
+        .request = "GET /b HTTP/1.1\r\nHost: t\r\n\r\n",
+    };
+    const thread = try peer.start();
+    var result = relic_reactor_tick(r, 2_000_000, &out, out.len);
+    while (result.count == 0 and result.pending) {
+        result = relic_reactor_tick(r, 2_000_000, &out, out.len);
+    }
+    if (result.count == 0) client.hangUp();
+    thread.join();
+    try std.testing.expectEqual(1, result.count);
+    try std.testing.expectEqual(null, peer.err);
+    const v = out[0];
+    try std.testing.expectEqualStrings("/b", v.head[v.target_off .. v.target_off + v.target_len]);
+    client.close();
+}
+
+test "tick: a tick that waits returns at once while an event waits for Dart" {
+    const srv = testBind(null) orelse return error.BindFailed;
+    const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer relic_reactor_destroy(r);
+
+    // With a connection open the loop has work in flight, so a pass
+    // that waits does wait.
+    const client = try TestClient.connect(relic_server_port(srv));
+    defer client.close();
+    _ = try testExchange(r, client, "GET /a HTTP/1.1\r\nHost: t\r\n\r\n");
+
+    try r.events.list.append(r.gpa, 0x1000);
+    var out: [4]*ExchangeView = undefined;
+    const start = std.Io.Clock.awake.now(threadIo());
+    const result = relic_reactor_tick(r, 2_000_000, &out, out.len);
+    // A tick that waited comes back two seconds late, and one that did
+    // not well under this even on a loaded machine.
+    try std.testing.expect(start.durationTo(std.Io.Clock.awake.now(threadIo())).toMilliseconds() < 500);
+    try std.testing.expectEqual(0, result.count);
+    var events: [1]usize = undefined;
+    try std.testing.expectEqual(1, relic_reactor_events(r, &events, events.len));
 }
 
 /// The stacks the reactor's tasks hold. The executor's own cache of free

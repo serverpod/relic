@@ -33,7 +33,12 @@ pub fn threadIo() std.Io {
 
 /// Monotonic milliseconds, the clock every deadline is on.
 pub fn nowMs() i64 {
-    return @divFloor(@as(i64, @intCast(zio.now().toNanoseconds())), std.time.ns_per_ms);
+    return msOf(zio.now());
+}
+
+/// `at`, a reading of `zio.now`, in nowMs's milliseconds.
+pub fn msOf(at: zio.Timestamp) i64 {
+    return @divFloor(@as(i64, @intCast(at.toNanoseconds())), std.time.ns_per_ms);
 }
 
 /// How many spare buffers a reactor keeps through a quiet time.
@@ -147,6 +152,11 @@ pub const Events = struct {
             self.taken = 0;
         }
         return n;
+    }
+
+    /// Whether Dart has taken every event.
+    pub fn isEmpty(self: *const Events) bool {
+        return self.taken == self.list.items.len;
     }
 
     pub fn deinit(self: *Events, gpa: std.mem.Allocator) void {

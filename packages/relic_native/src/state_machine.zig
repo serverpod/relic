@@ -8,14 +8,15 @@
 //!   acceptor thread: accept -> push the socket to a reactor -> poke its
 //!                    waiter
 //!   Dart:            relic_reactor_tick() applies what Dart answered,
-//!                    polls the loop once, and returns the exchanges that
-//!                    became ready for a handler
+//!                    polls the loop, and returns the exchanges that
+//!                    became ready for a handler. With a wait it polls
+//!                    again when the first poll left Dart nothing
 //!   loop callbacks:  a receive completes -> the head is scanned and
 //!                    parsed -> the connection goes on the ready list
 //!   Dart:            handles it and answers, which only records the
 //!                    answer. The next tick queues the send, and on
 //!                    io_uring the sends and receives of a whole batch go
-//!                    to the kernel in that tick's one poll.
+//!                    to the kernel in that tick's first poll.
 //!
 //! While Dart has nothing to do it parks a waiter thread on the loop's
 //! host handle, which wakes it with one port message when the loop has
