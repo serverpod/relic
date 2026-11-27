@@ -14,6 +14,7 @@ const Reactor = @import("reactor.zig").Reactor;
 const nowMs = @import("reactor.zig").nowMs;
 const Server = @import("server.zig").Server;
 const test_options = @import("../test_support.zig").test_options;
+const FollowUpClient = @import("../test_support.zig").FollowUpClient;
 const TestClient = @import("../test_support.zig").TestClient;
 const sleepMs = @import("../test_support.zig").sleepMs;
 const testPem = @import("../test_support.zig").testPem;
@@ -138,6 +139,38 @@ test "state_machine: a request reaches Dart and its inline response goes out" {
     try std.testing.expectEqualStrings("/x", v.head[v.target_off .. v.target_off + v.target_len]);
     try std.testing.expectEqual(1, r.shared.active.load(.monotonic));
     respondInline(v, no_content);
+    try tickForResponse(r, client, no_content);
+
+    client.close();
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a tick that waits sends Dart's response first and returns with the request that follows" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    try client.writeAll("GET /a HTTP/1.1\r\nHost: t\r\n\r\n");
+    respondInline(try tickForExchange(r), no_content);
+
+    // The peer asks for /b once it has read the response to /a. A tick
+    // that held the response back would wait its two seconds out, and one
+    // that came back when the send was done would hand out nothing.
+    var peer: FollowUpClient = .{
+        .client = client,
+        .reply_len = no_content.len,
+        .request = "GET /b HTTP/1.1\r\nHost: t\r\n\r\n",
+    };
+    const thread = try peer.start();
+    var out: [4]*ExchangeView = undefined;
+    const result = m.api.relic_reactor_tick(r, 2_000_000, &out, out.len);
+    if (result.count == 0) client.hangUp();
+    thread.join();
+    try std.testing.expectEqual(1, result.count);
+    try std.testing.expectEqual(null, peer.err);
+    try std.testing.expectEqualStrings("/b", targetOf(out[0]));
+    respondInline(out[0], no_content);
     try tickForResponse(r, client, no_content);
 
     client.close();

@@ -115,6 +115,12 @@ pub const Reactor = struct {
         self.buffers_gpa.destroy(buffers);
     }
 
+    /// Whether the tick has an exchange, an event or a ready task that
+    /// Dart must come back for, so a pass must not wait.
+    pub fn hasWorkForDart(self: *const Reactor) bool {
+        return self.pending or !self.ready.isEmpty() or !self.events.isEmpty();
+    }
+
     /// Lists the connection and starts the sweeper when it is not
     /// running.
     pub fn addConn(self: *Reactor, conn: *Conn) void {

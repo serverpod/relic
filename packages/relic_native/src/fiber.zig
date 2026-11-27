@@ -7,8 +7,9 @@
 //!   acceptor thread: accept -> push the socket to a reactor -> poke its
 //!                    waiter
 //!   Dart:            relic_reactor_tick() runs the reactor's tasks and
-//!                    polls its loop once, and returns the exchanges that
-//!                    became ready for a handler
+//!                    polls its loop in passes, the first with no wait,
+//!                    and returns the exchanges that became ready for a
+//!                    handler
 //!   task:            receiveHead -> parseHead -> read inline body ->
 //!                    push the Exchange on the ready list -> park on
 //!                    exchange.done
@@ -114,7 +115,20 @@ pub fn tick(r: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32) TickResu
     r.drainIncoming();
     r.drainResumes();
     r.drainWritersWanted();
-    r.pending = tickWithSignalStack(executor, .fromMicroseconds(wait_us)) catch false;
+    // A pass runs the tasks Dart's answers woke, then polls. With a wait
+    // it would poll for that long past an exchange such a task made
+    // ready, so those tasks run in a pass with none.
+    r.pending = tickWithSignalStack(executor, .zero) catch false;
+    var left_ns: u64 = @as(u64, wait_us) * std.time.ns_per_us;
+    // A pass that waits also comes back for a task the loop wakes, on
+    // IOCP for the one that sent a response in this tick. The second
+    // pass waits out the rest.
+    for (0..2) |_| {
+        if (left_ns == 0 or r.hasWorkForDart()) break;
+        const before = executor.loop.now();
+        r.pending = tickWithSignalStack(executor, .fromNanoseconds(left_ns)) catch false;
+        left_ns -|= @intCast(before.durationTo(executor.loop.now()).toNanoseconds());
+    }
     var n: u32 = 0;
     while (n < max) : (n += 1) {
         const node = r.ready.pop() orelse break;
