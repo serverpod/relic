@@ -173,8 +173,8 @@ final class NativeAdapter implements Adapter {
   /// Exchanges taken per poll.
   static const _batchSize = 64;
 
-  /// Polls per wake before yielding to the event loop, so timers and other
-  /// I/O get a turn while requests keep coming.
+  /// Ticks with work per turn before the drain yields to the event loop,
+  /// so timers and other I/O get a turn while requests keep coming.
   static const _batchesPerTurn = 4;
 
   /// The most bytes a WebSocket message from a peer may have.
@@ -456,10 +456,15 @@ final class NativeAdapter implements Adapter {
     _inDrain = true;
     var handedOver = false;
     var parked = false;
+    var batches = 0;
+    // The microseconds the next tick waits in the kernel for a request.
+    var linger = 0;
     try {
-      for (var batch = 0; batch < _batchesPerTurn; batch++) {
+      while (true) {
         _drainAgain = false;
-        final tick = _tick(0);
+        final lingered = linger > 0;
+        final tick = _tick(linger);
+        linger = 0;
         final n = tick.count;
         final pending = tick.pending;
         if (_handOver(n, sink)) handedOver = true;
@@ -470,7 +475,16 @@ final class NativeAdapter implements Adapter {
         final onlyAsync = n > 0 && handedOver && !queued && !pending;
         if (onlyAsync) break;
         final busy = n > 0 || queued || pending;
-        if (busy) continue;
+        if (busy) {
+          if (++batches == _batchesPerTurn) break;
+          // A wait caught these requests, so the next one is a pause away
+          // too. The tick that sends their answers waits for it, which
+          // saves the tick that would poll in between and find nothing.
+          if (lingered && !handedOver && _inFlight.isEmpty) {
+            linger = _linger.inMicroseconds;
+          }
+          continue;
+        }
         // Answers handed over this turn come from microtasks. End the turn
         // so they run.
         if (handedOver) break;
@@ -487,14 +501,13 @@ final class NativeAdapter implements Adapter {
           return;
         }
         // A short wait catches the next request without the waiter's thread
-        // handoff.
-        _drainAgain = false;
-        final linger = _tick(_linger.inMicroseconds);
-        if (_handOver(linger.count, sink)) handedOver = true;
-        if (linger.count > 0 || _drainAgain || linger.pending) continue;
-        native.reactorWait(_reactor);
-        parked = true;
-        return;
+        // handoff. The drain parks when one just came back with nothing.
+        if (!lingered) linger = _linger.inMicroseconds;
+        if (linger == 0) {
+          native.reactorWait(_reactor);
+          parked = true;
+          return;
+        }
       }
     } finally {
       _inDrain = false;
