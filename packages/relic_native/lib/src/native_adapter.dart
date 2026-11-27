@@ -15,6 +15,7 @@ import 'package:web_socket/web_socket.dart';
 
 import 'bindings.dart' as native;
 import 'linger_budget.dart';
+import 'linger_gate.dart';
 
 part 'native_web_socket.dart';
 
@@ -468,7 +469,11 @@ final class NativeAdapter implements Adapter {
         linger = 0;
         final n = tick.count;
         final pending = tick.pending;
-        if (_handOver(n, sink)) handedOver = true;
+        final handed = _handOver(n, sink);
+        if (handed) handedOver = true;
+        // An event is a catch as much as a request is. The messages of a
+        // WebSocket come as events alone.
+        if (lingered) _lingerGate.record(caught: n > 0 || handed);
         final queued = _drainAgain;
         if (n > 0 || handedOver) _idleYields = 0;
         // Requests that went to async handlers get their answers after the
@@ -502,7 +507,8 @@ final class NativeAdapter implements Adapter {
           return;
         }
         // A short wait catches the next request without the waiter's thread
-        // handoff. The drain parks when one just came back with nothing.
+        // handoff. The drain parks when one just came back with nothing, or
+        // when lingers have stopped catching.
         if (!lingered) linger = _lingerWait();
         if (linger == 0) {
           native.reactorWait(_reactor);
@@ -534,10 +540,12 @@ final class NativeAdapter implements Adapter {
         : native.reactorTick(_reactor, waitUs, _exchangesOut, _batchSize),
   );
 
-  /// The microseconds a drain that has gone idle lingers.
+  /// The microseconds a drain that has gone idle lingers, or 0 when it
+  /// parks at once.
   ///
-  /// [_lingerTick] must follow at once.
+  /// [_lingerTick] must follow at once when this is not 0.
   int _lingerWait() {
+    if (!_lingerGate.admit()) return 0;
     _lingerStart = _clock.elapsedMicroseconds;
     return _lingerBudget.take(_lingerStart);
   }
@@ -555,6 +563,7 @@ final class NativeAdapter implements Adapter {
     return tick;
   }
 
+  final _lingerGate = LingerGate();
   final _lingerBudget = LingerBudget();
 
   /// The clock of [_lingerBudget].
