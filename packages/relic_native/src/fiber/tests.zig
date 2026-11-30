@@ -866,6 +866,26 @@ test "park: a connection that waits for a request holds no task" {
     try std.testing.expectEqual(1, r.shared.idle.load(.monotonic));
 }
 
+test "park: the tick that sees a parked connection's request hands it out" {
+    const srv = testBind(null) orelse return error.BindFailed;
+    const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(relic_server_port(srv));
+    defer client.close();
+    try testParked(r, client);
+
+    try client.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    // The request is in the socket before the one tick that follows.
+    sleepMs(20);
+    var out: [4]*ExchangeView = undefined;
+    try std.testing.expectEqual(1, relic_reactor_tick(r, 200_000, &out, out.len).count);
+    try std.testing.expectEqual(0, r.parked);
+    testRespondNoContent(out[0]);
+    var reply: [test_no_content.len]u8 = undefined;
+    try std.testing.expectEqualStrings(test_no_content, try testReceive(r, client, &reply));
+}
+
 test "park: a parked connection past its deadline is closed" {
     const srv = testBind(null) orelse return error.BindFailed;
     const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
