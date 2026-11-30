@@ -448,7 +448,7 @@ test "state_machine: Dart's answer to a connection whose socket closed after the
     respondInline(v, no_content);
     // What the next tick applies first, ahead of the close.
     r.loop.adoptThread();
-    c.applyDart(nowMs());
+    c.applyDart(r.loopNow());
     r.loop.releaseThread();
     try std.testing.expect(!c.send_busy);
     try std.testing.expectEqual(null, c.out_head);
@@ -800,6 +800,30 @@ test "state_machine: the idle timeout closes a connection that sends nothing" {
     const client = try TestClient.connect(m.api.relic_server_port(srv));
     defer client.close();
     try tickUntilNoConnections(r);
+}
+
+test "state_machine: a connection that arrives after a quiet time longer than the idle timeout still gets that long to send its request" {
+    var options = test_options;
+    options.idle_timeout_ms = 300;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    var out: [4]*ExchangeView = undefined;
+    _ = m.api.relic_reactor_tick(r, 0, &out, out.len);
+    sleepMs(600);
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    // The reactor takes the connection in and sets its deadline.
+    const taken_in = deadlineIn(100);
+    while (nowMs() < taken_in) {
+        _ = m.api.relic_reactor_tick(r, 1_000, &out, out.len);
+        sleepMs(1);
+    }
+    try client.writeAll("GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
+    const v = try tickForExchange(r);
+    respondInline(v, no_content);
+    try tickForResponse(r, client, no_content);
 }
 
 test "state_machine: the header timeout answers a slow head with a 408" {
