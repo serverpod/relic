@@ -42,7 +42,7 @@ const Task = @import("reactor.zig").Task;
 const adjust = @import("../server.zig").adjust;
 const dart_bytes = @import("../server.zig").dart_bytes;
 const millis = @import("reactor.zig").millis;
-const nowMs = @import("../reactor.zig").nowMs;
+const msOf = @import("../reactor.zig").msOf;
 const stampDate = @import("reactor.zig").stampDate;
 const swept_write_max = @import("reactor.zig").swept_write_max;
 
@@ -379,9 +379,19 @@ pub const Conn = struct {
     rest_asked: bool = false,
 
     /// Starts a phase that must end within `ms`, or without a limit for 0.
+    ///
+    /// The time is the executor loop's last reading of the clock. A task
+    /// runs inside Executor.run, which has the loop read the clock as it
+    /// starts and after every wait, so the reading is as old as the tasks
+    /// that ran since, and a request costs no clock read here.
     fn arm(self: *Conn, ms: u32) void {
         self.settle();
-        self.deadline = if (ms == 0) 0 else nowMs() + ms;
+        if (ms == 0) {
+            self.deadline = 0;
+            return;
+        }
+        const c: *Connection = @fieldParentPtr("conn", self);
+        self.deadline = msOf(c.reactor.rt.main_executor.loop.now()) + ms;
     }
 
     /// Ends the phase.
