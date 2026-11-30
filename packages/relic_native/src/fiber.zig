@@ -61,6 +61,7 @@ const runtimeOptions = @import("fiber/server.zig").runtimeOptions;
 const endTakenOver = @import("fiber/conn.zig").endTakenOver;
 const ioOf = @import("fiber/conn.zig").ioOf;
 const nowMs = @import("reactor.zig").nowMs;
+const msOf = @import("reactor.zig").msOf;
 const tickWithSignalStack = @import("fiber/reactor.zig").tickWithSignalStack;
 const unbindThread = @import("fiber/reactor.zig").unbindThread;
 const wantWriter = @import("fiber/conn.zig").wantWriter;
@@ -111,7 +112,8 @@ pub fn tick(r: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32) TickResu
     // it, so what they spawn runs in this tick.
     bindThread(executor);
     defer unbindThread(executor);
-    r.date.refresh(nowMs());
+    const started = zio.now();
+    r.date.refresh(msOf(started));
     r.drainIncoming();
     r.drainResumes();
     r.drainWritersWanted();
@@ -129,6 +131,8 @@ pub fn tick(r: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32) TickResu
         r.pending = tickWithSignalStack(executor, .fromNanoseconds(left_ns)) catch false;
         left_ns -|= @intCast(before.durationTo(executor.loop.now()).toNanoseconds());
     }
+    // Dart asks how long a tick took only of one it let wait.
+    r.tick_us = if (wait_us == 0) 0 else @intCast(@min(started.durationTo(zio.now()).toMicroseconds(), std.math.maxInt(u32)));
     var n: u32 = 0;
     while (n < max) : (n += 1) {
         const node = r.ready.pop() orelse break;
@@ -332,6 +336,18 @@ pub fn destroyReactor(r: *Reactor) void {
     r.events.deinit(r.gpa);
     const gpa = r.gpa;
     gpa.destroy(r);
+}
+
+/// A reading of the monotonic clock in microseconds, the time Dart's
+/// linger budget runs on.
+pub fn clockUs(_: *Reactor) i64 {
+    return @divFloor(@as(i64, @intCast(zio.now().toNanoseconds())), std.time.ns_per_us);
+}
+
+/// The microseconds the last tick took when it was asked to wait, which
+/// is what it held the isolate's event loop for.
+pub fn tickUs(r: *Reactor) u32 {
+    return r.tick_us;
 }
 
 /// When the waiter must wake the isolate at the latest: the loop's next

@@ -54,8 +54,8 @@ pub fn exportAll(comptime Api: type) void {
 /// - `id`, what relic_native_core answers,
 /// - `Server` and `Reactor`, a Reactor holding its server.Shared as
 ///   `shared`, its Events as `events` and its Server as `server`,
-/// - `createReactor`, `stopReactor`, `destroyReactor`, `tick` and
-///   `wakeDeadline` for the reactor calls,
+/// - `createReactor`, `stopReactor`, `destroyReactor`, `tick`,
+///   `wakeDeadline`, `clockUs` and `tickUs` for the reactor calls,
 /// - `responseOf(view)`, the exchange's Response,
 /// - `takeInbound(view)`, the next inbound chunk or message, with `ptr`,
 ///   `len`, `last`, `ok` and `kind`, and `inboundTaken(view, chunk)`,
@@ -183,6 +183,20 @@ pub fn Abi(comptime Core: type) type {
         /// first.
         pub fn relic_reactor_events(r: *Reactor, out: [*]usize, max: u32) callconv(.c) u32 {
             return r.events.take(out, max);
+        }
+
+        /// The reactor's monotonic clock in microseconds. The state
+        /// machine core answers with its loop's last reading, the end of
+        /// the last tick's wait, and reads no clock for it.
+        pub fn relic_reactor_clock_us(r: *Reactor) callconv(.c) i64 {
+            return Core.clockUs(r);
+        }
+
+        /// The microseconds the last relic_reactor_tick took from its
+        /// start to the end of its last wait. The fiber core measures
+        /// only a tick that was given a wait, and answers 0 for another.
+        pub fn relic_reactor_tick_us(r: *Reactor) callconv(.c) u32 {
+            return Core.tickUs(r);
         }
 
         /// Arms the waiter, which posts one message to the isolate's port

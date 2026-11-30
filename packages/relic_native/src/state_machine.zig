@@ -39,6 +39,8 @@ pub const stopReactor = Reactor.stopServing;
 pub const destroyReactor = Reactor.destroy;
 pub const tick = Reactor.tick;
 pub const wakeDeadline = Reactor.wakeDeadline;
+pub const clockUs = Reactor.clockUs;
+pub const tickUs = Reactor.tickUs;
 
 /// The calls this core exports, as exports.zig declares them.
 pub const api = @import("exports.zig").Abi(@This());

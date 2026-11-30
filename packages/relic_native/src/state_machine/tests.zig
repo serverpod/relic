@@ -826,6 +826,30 @@ test "state_machine: a connection that arrives after a quiet time longer than th
     try tickForResponse(r, client, no_content);
 }
 
+test "state_machine: a tick that waits reports how long it took, and the reactor's clock moves on by at least that" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    // A tick with nothing in flight on the loop returns at once, so a
+    // connection that sends nothing gives this one something to wait on.
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    var out: [4]*ExchangeView = undefined;
+    const taken_in = deadlineIn(2000);
+    while (r.live == 0 and nowMs() < taken_in) {
+        _ = m.api.relic_reactor_tick(r, 1_000, &out, out.len);
+        sleepMs(1);
+    }
+    try std.testing.expectEqual(1, r.live);
+
+    const before = m.api.relic_reactor_clock_us(r);
+    _ = m.api.relic_reactor_tick(r, 20_000, &out, out.len);
+    const took = m.api.relic_reactor_tick_us(r);
+    try std.testing.expect(took >= 10_000);
+    try std.testing.expect(m.api.relic_reactor_clock_us(r) - before >= took);
+}
+
 test "state_machine: the header timeout answers a slow head with a 408" {
     var options = test_options;
     options.header_timeout_ms = 50;
