@@ -42,7 +42,6 @@ const http_date_len = abi.http_date_len;
 const Reactor = reactor_mod.Reactor;
 const Buffers = reactor_mod.Buffers;
 const dart_bytes = @import("../server.zig").dart_bytes;
-const nowMs = reactor_mod.nowMs;
 const body_store_keep = http.body_store_keep;
 const in_chunk_size = http.in_chunk_size;
 const in_credit = http.in_credit;
@@ -645,8 +644,8 @@ pub const Conn = struct {
     /// which just came.
     fn tlsInput(c: *Conn, s: *tls_mod.Session, n: usize) void {
         switch (s.phase) {
-            .first => c.tlsFirstByte(s, nowMs()),
-            .handshake => c.tlsHandshake(s, nowMs()),
+            .first => c.tlsFirstByte(s, c.reactor.loopNow()),
+            .handshake => c.tlsHandshake(s, c.reactor.loopNow()),
             .open => c.tlsDeliver(s),
             .done => {
                 // A read of a lingering close, which drops what it reads.
@@ -731,7 +730,7 @@ pub const Conn = struct {
 
     fn received(c: *Conn, result: ev.NetRecv.Error!usize, cancel: Cancel) void {
         if (c.stage == .closing or c.stage == .closed) return;
-        const now = nowMs();
+        const now = c.reactor.loopNow();
         if (c.pumping) {
             const n = result catch |err| {
                 if (err == error.Canceled and cancel == .close) return;
@@ -821,7 +820,7 @@ pub const Conn = struct {
         const quiet = (c.stage == .idle or c.stage == .taken) and c.rpos == c.rend;
         if (!quiet) return c.postRecv();
         if (!c.buffersFree()) {
-            c.aux_at = nowMs() + rest_after_ms;
+            c.aux_at = c.reactor.loopNow() + rest_after_ms;
             c.schedule();
             return c.postRecv();
         }
@@ -849,7 +848,7 @@ pub const Conn = struct {
         result catch return c.close();
         if (cancel != .none) return c.close();
         if (!c.takeBuffers()) return c.close();
-        c.aux_at = nowMs() + rest_after_ms;
+        c.aux_at = c.reactor.loopNow() + rest_after_ms;
         c.schedule();
         c.postRecv();
     }
@@ -1329,12 +1328,12 @@ pub const Conn = struct {
         s.inflater = .{ .strm = undefined };
         s.inflater.?.init(s.terms) catch {
             s.inflater = null;
-            return c.wsFail(nowMs(), 1011, "Out of memory");
+            return c.wsFail(c.reactor.loopNow(), 1011, "Out of memory");
         };
         s.deflater = .{ .strm = undefined };
         s.deflater.?.init(s.terms) catch {
             s.deflater = null;
-            return c.wsFail(nowMs(), 1011, "Out of memory");
+            return c.wsFail(c.reactor.loopNow(), 1011, "Out of memory");
         };
     }
 
@@ -1689,7 +1688,7 @@ pub const Conn = struct {
     fn takenWoken(c: *Conn, result: ev.NetPoll.Error!void) void {
         // Reading stopped for the end.
         if (c.stage != .taken) return;
-        const now = nowMs();
+        const now = c.reactor.loopNow();
         result catch return c.takenReadEnded(now, false);
         if (!c.takeBuffers()) return c.close();
         c.takenFeed(now);
@@ -2008,7 +2007,7 @@ pub const Conn = struct {
     /// flight, whose next record carries it, as one queued now does.
     fn rekey(c: *Conn, s: *tls_mod.Session) void {
         if (c.send_busy) return;
-        const now = nowMs();
+        const now = c.reactor.loopNow();
         if (c.out_head != null) return c.flush(now);
         s.sealRekey() catch return c.failNow(now);
         c.postCipherSend(s, 0, now);
@@ -2063,7 +2062,7 @@ pub const Conn = struct {
                 s.wire_clean = false;
                 return;
             }
-            return c.postCipherSendRest(s, nowMs());
+            return c.postCipherSendRest(s, c.reactor.loopNow());
         }
         const clear = s.out_clear;
         s.out_clear = 0;
@@ -2076,7 +2075,7 @@ pub const Conn = struct {
 
     fn sent(c: *Conn, result: ev.NetSend.Error!usize) void {
         if (c.stage == .closing or c.stage == .closed) return;
-        const now = nowMs();
+        const now = c.reactor.loopNow();
         if (c.takeover != .none and c.view.write_failed != 0) return c.takenWriteFailed(now);
         const n = result catch return c.sendFailed();
         c.tx_at = 0;
@@ -2117,7 +2116,7 @@ pub const Conn = struct {
     /// A send failed or stalled past the write timeout. Dart hears of it
     /// on a streamed response, and the connection ends.
     fn sendFailed(c: *Conn) void {
-        if (c.takeover != .none) return c.takenWriteFailed(nowMs());
+        if (c.takeover != .none) return c.takenWriteFailed(c.reactor.loopNow());
         if (c.streaming and c.dart_holds and !c.out_failed) {
             c.out_failed = true;
             c.view.write_failed = 1;
@@ -2203,7 +2202,7 @@ pub const Conn = struct {
         c.stage = .writing;
         c.seg_head = .{ .parts = .{ text, &.{}, &.{} }, .mark = .linger };
         c.pushSeg(&c.seg_head);
-        c.flush(nowMs());
+        c.flush(c.reactor.loopNow());
     }
 
     /// Shuts the send side, then reads and drops what the peer still
@@ -2233,7 +2232,7 @@ pub const Conn = struct {
         const seg = c.reactor.gpa.create(Seg) catch return c.linger();
         seg.* = .{ .parts = .{ record, &.{}, &.{} }, .heap = true, .mark = .linger };
         c.pushSeg(seg);
-        c.flush(nowMs());
+        c.flush(c.reactor.loopNow());
     }
 
     fn onShutdown(_: *ev.Loop, completion: *ev.Completion) void {
@@ -2247,7 +2246,7 @@ pub const Conn = struct {
     fn shutDown(c: *Conn, result: ev.NetShutdown.Error!void) void {
         if (c.stage == .closing or c.stage == .closed) return;
         result catch return c.close();
-        const now = nowMs();
+        const now = c.reactor.loopNow();
         c.rx = .linger;
         c.rx_at = now + lingering_close_ms;
         c.schedule();
@@ -2321,7 +2320,7 @@ pub const Conn = struct {
     /// Sends close_notify, or the alert a failed read queued, for
     /// lingering_close_ms at most.
     fn sendNotify(c: *Conn, record: []const u8) void {
-        c.tx_at = nowMs() + lingering_close_ms;
+        c.tx_at = c.reactor.loopNow() + lingering_close_ms;
         c.schedule();
         c.send = .init(c.stream.socket.handle, .fromSlice(record, &c.send_iov), .{});
         c.send.c.userdata = c;

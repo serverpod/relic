@@ -258,6 +258,17 @@ pub const Reactor = struct {
         }
     }
 
+    /// The loop's last reading of the clock, in nowMs's milliseconds,
+    /// which is what a deadline is set by. `tick`, `stopServing` and
+    /// `shutDown` have the loop read the clock as they start, since Dart
+    /// had the thread before them. The loop's poll reads it again after
+    /// its wait, ahead of the callbacks it runs. So no callback reads the
+    /// clock itself, which cost 75 to 100 cycles a read on a GCP guest,
+    /// two reads a request.
+    pub fn loopNow(self: *const Reactor) i64 {
+        return msOf(self.loop.now());
+    }
+
     /// Whether the tick has an exchange, an event or a connection to run
     /// again for Dart, so a poll must not wait.
     fn hasWorkForDart(self: *const Reactor) bool {
@@ -273,7 +284,8 @@ pub const Reactor = struct {
     pub fn tick(self: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32) TickResult {
         self.loop.adoptThread();
         defer self.loop.releaseThread();
-        var polled = zio.now();
+        self.loop.updateNow();
+        var polled = self.loop.now();
         var now = msOf(polled);
         self.date.refresh(now);
         self.takeIncoming(now);
@@ -302,7 +314,7 @@ pub const Reactor = struct {
             }
             self.loop.poll(.fromNanoseconds(@intCast(wait_ns))) catch {};
             const before = polled;
-            polled = zio.now();
+            polled = self.loop.now();
             now = msOf(polled);
             self.expireDeadlines(now);
             self.runDeferredRecvs();
@@ -346,6 +358,7 @@ pub const Reactor = struct {
     pub fn stopServing(self: *Reactor) void {
         self.loop.adoptThread();
         defer self.loop.releaseThread();
+        self.loop.updateNow();
         self.stop = true;
         self.shared.accepting.store(false, .release);
         for (self.conns.items) |maybe| {
@@ -360,6 +373,7 @@ pub const Reactor = struct {
         self.loop.adoptThread();
         defer self.loop.releaseThread();
         self.loop.adoptWakeThread();
+        self.loop.updateNow();
         // Sockets that arrived after the last tick never got a connection.
         while (self.shared.incoming.pop()) |node| {
             const inc: *Incoming = @fieldParentPtr("node", node);
@@ -367,7 +381,7 @@ pub const Reactor = struct {
             self.gpa.destroy(inc);
         }
         // What Dart answered since the last tick goes out first.
-        self.applyDirty(nowMs());
+        self.applyDirty(self.loopNow());
         self.runDeferredRecvs();
         self.loop.poll(.zero) catch {};
         // A request on the ready list is one Dart never took, so nothing
