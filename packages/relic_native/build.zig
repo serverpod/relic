@@ -20,7 +20,14 @@ pub fn build(b: *std.Build) void {
     const strip = b.option(bool, "strip", "Strip debug info (used for published binaries)") orelse false;
     const sanitize_thread = b.option(bool, "sanitize-thread", "Build the unit tests under ThreadSanitizer") orelse false;
     const with_tests = b.option(bool, "tests", "Define the test step, which fetches tls.zig (default true)") orelse true;
-    const backend = b.option([]const u8, "backend", "zio's event loop backend: poll, linux, epoll, kqueue, io_uring or iocp (default: the platform's)");
+    // epoll on Linux, where zio's own choice is its linux backend, which
+    // runs on io_uring when it can set up a ring. A completion's task
+    // work runs on the thread that armed the request, which sleeps in
+    // the Dart VM's event loop, so a request at a low rate wakes one
+    // thread more on io_uring. epoll took 11 to 40 us off the median
+    // there and 17% off the CPU a request in the sweep of 2026-11-29.
+    const backend: ?[]const u8 = b.option([]const u8, "backend", "zio's event loop backend: poll, linux, epoll, kqueue, io_uring or iocp (default: epoll on Linux, else the platform's)") orelse
+        if (target.result.os.tag == .linux) "epoll" else null;
     const core = b.option(Core, "core", "The connection core: fiber or state_machine (default fiber)") orelse .fiber;
     const root_source = b.path(switch (core) {
         .fiber => "src/fiber.zig",
