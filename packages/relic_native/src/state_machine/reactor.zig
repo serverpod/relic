@@ -342,11 +342,10 @@ pub const Reactor = struct {
     /// deadline, loop timer or trim of the spare buffers, on nowMs's clock,
     /// or max for never.
     pub fn wakeDeadline(self: *Reactor) i64 {
-        const now = nowMs();
         var until: i64 = std.math.maxInt(i64);
         if (self.nextDeadline()) |at| until = at;
         if (self.loop.nextTimerDeadline()) |d| {
-            until = @min(until, now + @as(i64, @intCast(d.toMilliseconds())) + 1);
+            until = @min(until, nowMs() + @as(i64, @intCast(d.toMilliseconds())) + 1);
         }
         if (self.spare.count > kept_spare_buffers) until = @min(until, self.next_trim_ms);
         return until;
