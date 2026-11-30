@@ -106,6 +106,16 @@ pub fn createReactor(srv: *Server, port: dart.Dart_Port_DL) !*Reactor {
     return r;
 }
 
+/// Starts the tasks of the parked connections whose poll came back in
+/// the tick's last pass, and runs them in a pass with no wait, so the
+/// request of such a connection goes out with this tick. On a thread
+/// without its signal stack they stay listed for the next tick.
+fn runListedResumes(r: *Reactor, executor: *Executor, has_signal_stack: bool) void {
+    if (!has_signal_stack or !r.resume_listed) return;
+    r.drainResumes();
+    r.pending = executor.tick(.zero) catch false;
+}
+
 pub fn tick(r: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32) TickResult {
     const executor = &r.rt.main_executor;
     // The drains spawn tasks, which needs a binding, and the tick keeps
@@ -120,20 +130,29 @@ pub fn tick(r: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32) TickResu
     // A pass runs the tasks Dart's answers woke, then polls. With a wait
     // it would poll for that long past an exchange such a task made
     // ready, so those tasks run in a pass with none.
+    r.in_tick = true;
+    defer r.in_tick = false;
     const first = tickWithSignalStack(executor, .zero);
     r.pending = first catch false;
+    const has_signal_stack = if (first) |_| true else |_| false;
+    runListedResumes(r, executor, has_signal_stack);
     var left_ns: u64 = @as(u64, wait_us) * std.time.ns_per_us;
     // A pass that waits also comes back for a task the loop wakes, on
     // IOCP for the one that sent a response in this tick. The second
     // pass waits out the rest.
     for (0..2) |_| {
-        if (left_ns == 0 or r.hasWorkForDart()) break;
+        // The pass that ran the listed ones can list another. A wait
+        // would hold its request for as long.
+        if (left_ns == 0 or r.resume_listed or r.hasWorkForDart()) break;
         const before = executor.loop.now();
         // The first pass gave the thread its signal stack, and only the
         // reactor's tasks ran since.
         r.pending = if (first) |_| executor.tick(.fromNanoseconds(left_ns)) catch false else |_| false;
         left_ns -|= @intCast(before.durationTo(executor.loop.now()).toNanoseconds());
+        runListedResumes(r, executor, has_signal_stack);
     }
+    // A connection still listed is for the next tick, at once.
+    if (r.resume_listed) r.pending = true;
     // Dart asks how long a tick took only of one it let wait.
     r.tick_us = if (wait_us == 0) 0 else @intCast(@min(started.durationTo(zio.now()).toMicroseconds(), std.math.maxInt(u32)));
     var n: u32 = 0;

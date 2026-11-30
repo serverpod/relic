@@ -41,6 +41,7 @@ const Reactor = @import("reactor.zig").Reactor;
 const Task = @import("reactor.zig").Task;
 const adjust = @import("../server.zig").adjust;
 const dart_bytes = @import("../server.zig").dart_bytes;
+const isBound = @import("reactor.zig").isBound;
 const millis = @import("reactor.zig").millis;
 const msOf = @import("../reactor.zig").msOf;
 const stampDate = @import("reactor.zig").stampDate;
@@ -294,10 +295,19 @@ fn unparkConn(c: *Connection) void {
 /// The socket has input, or unparkConn ended the poll. This may run on
 /// another thread than the reactor's, so it only hands the connection
 /// over, as the acceptor hands over a socket.
+///
+/// Inside a tick of the reactor itself there is nobody to wake: the tick
+/// starts the task once its pass is done. A wake through the waiter cost
+/// a write to its pipe and a tick that only started the task, 0.96
+/// writes and 4.4 ticks a response for connections that had parked.
 fn onParkedWake(_: *zio.ev.Loop, completion: *zio.ev.Completion) void {
     const c: *Connection = @ptrCast(@alignCast(completion.userdata.?));
     const r = c.reactor;
     r.resumes.push(&c.resume_node);
+    if (isBound(&r.rt.main_executor) and r.in_tick) {
+        r.resume_listed = true;
+        return;
+    }
     r.shared.waiter.poke();
 }
 
