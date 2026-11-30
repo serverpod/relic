@@ -37,11 +37,13 @@ const relic_alloc = @import("../fiber.zig").api.relic_alloc;
 const relic_finish_stream = @import("../fiber.zig").api.relic_finish_stream;
 const relic_free = @import("../fiber.zig").api.relic_free;
 const relic_hijack = @import("../fiber.zig").api.relic_hijack;
+const relic_reactor_clock_us = @import("../fiber.zig").api.relic_reactor_clock_us;
 const relic_reactor_create = @import("../fiber.zig").api.relic_reactor_create;
 const relic_reactor_destroy = @import("../fiber.zig").api.relic_reactor_destroy;
 const relic_reactor_events = @import("../fiber.zig").api.relic_reactor_events;
 const relic_reactor_stop = @import("../fiber.zig").api.relic_reactor_stop;
 const relic_reactor_tick = @import("../fiber.zig").api.relic_reactor_tick;
+const relic_reactor_tick_us = @import("../fiber.zig").api.relic_reactor_tick_us;
 const relic_reactor_wait = @import("../fiber.zig").api.relic_reactor_wait;
 const relic_respond = @import("../fiber.zig").api.relic_respond;
 const relic_server_bind = @import("../fiber.zig").api.relic_server_bind;
@@ -257,6 +259,30 @@ fn checkStopShedsIdle(srv: *Server) !void {
         }
     }
     try std.testing.expect(refused);
+}
+
+test "tick: a tick that is given a wait reports how long it took, and one that is given none reports 0" {
+    const srv = testBind(null) orelse return error.BindFailed;
+    const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer relic_reactor_destroy(r);
+
+    const idle = try TestClient.connect(relic_server_port(srv));
+    defer idle.close();
+    var out: [4]*ExchangeView = undefined;
+    var rounds: usize = 0;
+    while (r.shared.idle.load(.monotonic) == 0 and rounds < 200) : (rounds += 1) {
+        _ = relic_reactor_tick(r, 0, &out, out.len);
+        sleepMs(5);
+    }
+    try std.testing.expectEqual(1, r.shared.connections.load(.monotonic));
+
+    const before = relic_reactor_clock_us(r);
+    _ = relic_reactor_tick(r, 20_000, &out, out.len);
+    const took = relic_reactor_tick_us(r);
+    try std.testing.expect(took > 0);
+    try std.testing.expect(relic_reactor_clock_us(r) - before >= took);
+    _ = relic_reactor_tick(r, 0, &out, out.len);
+    try std.testing.expectEqual(0, relic_reactor_tick_us(r));
 }
 
 test "attach: a refused attach leaks no file descriptors" {

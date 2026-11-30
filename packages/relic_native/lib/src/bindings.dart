@@ -250,6 +250,26 @@ external int reactorTickOnNewThread(
 )
 external int reactorEvents(Pointer<Void> reactor, Pointer<Size> out, int max);
 
+/// The reactor's monotonic clock in microseconds.
+///
+/// The state machine core answers with the time its loop last read, at
+/// the end of the last tick's wait, so the call reads no clock.
+@Native<Int64 Function(Pointer<Void>)>(
+  symbol: 'relic_reactor_clock_us',
+  isLeaf: true,
+)
+external int reactorClock(Pointer<Void> reactor);
+
+/// The microseconds the last [reactorTick] took, from its start to the
+/// end of its last wait.
+///
+/// The fiber core measures only a tick that was given a wait.
+@Native<Uint32 Function(Pointer<Void>)>(
+  symbol: 'relic_reactor_tick_us',
+  isLeaf: true,
+)
+external int reactorTickTook(Pointer<Void> reactor);
+
 /// Arms one wake message for when the loop has events or a timer is due.
 @Native<Void Function(Pointer<Void>)>(symbol: 'relic_reactor_wait')
 external void reactorWait(Pointer<Void> reactor);

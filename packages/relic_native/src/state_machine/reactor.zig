@@ -120,6 +120,9 @@ pub const Reactor = struct {
     buffers_gpa: std.mem.Allocator,
     spare: SparePool(Buffers) = .{},
     next_trim_ms: i64 = 0,
+    /// The microseconds the last tick took from its start to the end of
+    /// its last wait, by the loop's readings of the clock.
+    tick_us: u32 = 0,
 
     /// Buffers for a connection, from the spare ones when there are any.
     pub fn takeBuffers(self: *Reactor) ?*Buffers {
@@ -269,6 +272,17 @@ pub const Reactor = struct {
         return msOf(self.loop.now());
     }
 
+    /// `loopNow` in microseconds, the time Dart's linger budget runs on.
+    pub fn clockUs(self: *const Reactor) i64 {
+        return @divFloor(@as(i64, @intCast(self.loop.now().toNanoseconds())), std.time.ns_per_us);
+    }
+
+    /// The microseconds the last tick took, which is what a tick that
+    /// waited held the isolate's event loop for.
+    pub fn tickUs(self: *const Reactor) u32 {
+        return self.tick_us;
+    }
+
     /// Whether the tick has an exchange, an event or a connection to run
     /// again for Dart, so a poll must not wait.
     fn hasWorkForDart(self: *const Reactor) bool {
@@ -285,7 +299,8 @@ pub const Reactor = struct {
         self.loop.adoptThread();
         defer self.loop.releaseThread();
         self.loop.updateNow();
-        var polled = self.loop.now();
+        const started = self.loop.now();
+        var polled = started;
         var now = msOf(polled);
         self.date.refresh(now);
         self.takeIncoming(now);
@@ -321,6 +336,7 @@ pub const Reactor = struct {
             left_ns -|= @intCast(before.durationTo(polled).toNanoseconds());
             if (left_ns == 0 or self.hasWorkForDart()) break;
         }
+        self.tick_us = @intCast(@min(started.durationTo(polled).toMicroseconds(), std.math.maxInt(u32)));
         if (now >= self.next_trim_ms) {
             self.trimSpareBuffers(kept_spare_buffers);
             self.next_trim_ms = now + trim_spare_ms;

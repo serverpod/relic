@@ -72,6 +72,9 @@ pub const Reactor = struct {
     /// The last tick left ready tasks behind, so the next one must come
     /// without a wait.
     pending: bool = false,
+    /// The microseconds the last tick took when it was asked to wait, 0
+    /// when it was not.
+    tick_us: u32 = 0,
     stop: bool = false,
     /// Destroy is cancelling the connections on the isolate's thread.
     destroying: bool = false,
