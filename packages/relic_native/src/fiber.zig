@@ -120,7 +120,8 @@ pub fn tick(r: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32) TickResu
     // A pass runs the tasks Dart's answers woke, then polls. With a wait
     // it would poll for that long past an exchange such a task made
     // ready, so those tasks run in a pass with none.
-    r.pending = tickWithSignalStack(executor, .zero) catch false;
+    const first = tickWithSignalStack(executor, .zero);
+    r.pending = first catch false;
     var left_ns: u64 = @as(u64, wait_us) * std.time.ns_per_us;
     // A pass that waits also comes back for a task the loop wakes, on
     // IOCP for the one that sent a response in this tick. The second
@@ -128,7 +129,9 @@ pub fn tick(r: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32) TickResu
     for (0..2) |_| {
         if (left_ns == 0 or r.hasWorkForDart()) break;
         const before = executor.loop.now();
-        r.pending = tickWithSignalStack(executor, .fromNanoseconds(left_ns)) catch false;
+        // The first pass gave the thread its signal stack, and only the
+        // reactor's tasks ran since.
+        r.pending = if (first) |_| executor.tick(.fromNanoseconds(left_ns)) catch false else |_| false;
         left_ns -|= @intCast(before.durationTo(executor.loop.now()).toNanoseconds());
     }
     // Dart asks how long a tick took only of one it let wait.
