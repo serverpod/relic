@@ -2,7 +2,8 @@
 // the library builds for, and once on io_uring. The io_uring run allows
 // the syscalls that Docker's default seccomp profile blocks. The repo is
 // mounted read-only and the package copied out of it, since zig fetches
-// zio into a zig-pkg directory next to build.zig.
+// zio into a zig-pkg directory next to build.zig. The copy leaves out the
+// package's own build output and caches, which run to gigabytes.
 //
 //   dart run tool/linux_test.dart               # relic_native, both backends
 //   dart run tool/linux_test.dart --zio=<path>  # and the suite of a zio checkout
@@ -32,8 +33,9 @@ Future<void> main(List<String> args) async {
   ]) {
     stdout.writeln('== relic_native on $name');
     failed |= !await _run(
-      [...options, '-v', '$repo:$repo:ro'],
-      'cp -r $package /work && cd /work && '
+      [...options, '-v', '$repo:$repo:ro', '-w', package],
+      'mkdir /work && tar --exclude=./.zig-cache --exclude=./zig-out '
+      '--exclude=./.dart_tool -cf - . | tar -C /work -xf - && cd /work && '
       'zig build test $flag --cache-dir /tmp/zc --summary all',
     );
   }
@@ -73,13 +75,18 @@ Future<void> _ensureImage(String package) async {
 
 /// Runs [command] in the image and prints the summary lines. True on
 /// success.
+///
+/// The shell runs with `pipefail`, so the copy fails when the tar that
+/// packs does.
 Future<bool> _run(List<String> dockerOptions, String command) async {
   final result = await Process.run('docker', [
     'run',
     '--rm',
     ...dockerOptions,
     _image,
-    'sh',
+    'bash',
+    '-o',
+    'pipefail',
     '-c',
     '$command 2>&1',
   ]);
