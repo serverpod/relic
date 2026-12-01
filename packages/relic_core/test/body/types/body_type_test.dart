@@ -211,6 +211,15 @@ void main() {
     expect(identical(a.bodyType, b.bodyType), isTrue);
   });
 
+  test('Given two XML bodies in the utf8 encoding, '
+      'when their types are read, '
+      'then the BodyType is shared.', () {
+    final a = Body.fromString('<a/>', mimeType: MimeType.xml);
+    final b = Body.fromString('<b/>', mimeType: MimeType.xml);
+
+    expect(a.bodyType, same(b.bodyType));
+  });
+
   test('Given two bodies with an encoding instance each, '
       'when their types are read, '
       'then each type carries its own encoding', () {
