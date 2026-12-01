@@ -3,6 +3,9 @@
   - A WebSocket is compressed only when its upgrade asks for it, on every adapter. `relic_io` used to accept a client's offer with the defaults of `dart:io`. Pass `compression: WebSocketCompression.defaults` to keep doing so
   - Off is the default for two reasons. Compression keeps zlib state for every connection, about 100 KB more on an idle one as measured, and any client can ask for it. It is a security concern as well: a message that holds a secret beside text an attacker chooses gives the secret away through its compressed length, as in the CRIME and BREACH attacks
   - An adapter says whether it can compress with `AdapterCapabilities.webSocketDeflate`, and `AdapterExchange.upgradeWebSocket` takes the agreed terms as `deflate`. An adapter outside this repository needs the new parameter
+- feat: `RequestTarget.fromHead` takes an origin-form request target where it sits in the bytes of a request head, for an adapter that parses the request line itself
+  - The bytes are read in place and not copied, so the head must not change afterwards
+  - One scan finds the query and what `validate` checks
 
 ## 2.0.1
 - fix: `ContentTypeHeader` follows the media type grammar of RFC 9110 8.3.1. It reads the bytes with the scanner the other typed headers use, in place of the regular expressions of `http_parser`, and a value parses in about a seventh of the time

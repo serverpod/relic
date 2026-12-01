@@ -2,12 +2,34 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:relic_core/relic_core.dart';
+import 'package:relic_core/src/adapter/request_target.dart'
+    show RequestTargetInternal;
 import 'package:relic_core/src/context/result.dart' show RequestInternal;
 import 'package:relic_core/src/router/normalized_path.dart'
     show NormalizedPathInternal;
 import 'package:test/test.dart';
 
 Uint8List _bytes(String s) => ascii.encode(s);
+
+/// [target] as [RequestTarget.fromBytes] takes it, split at its first `?`.
+RequestTarget _fromBytes(String target) {
+  final q = target.indexOf('?');
+  return RequestTarget.fromBytes(
+    _bytes(q < 0 ? target : target.substring(0, q)),
+    q < 0 ? null : _bytes(target.substring(q + 1)),
+  );
+}
+
+/// [target] where an adapter finds it, in the request line of a head.
+RequestTarget _inHead(String target) {
+  const before = 'GET ';
+  final head = _bytes('$before$target HTTP/1.1\r\nHost: h\r\n\r\n');
+  return RequestTarget.fromHead(
+    head,
+    before.length,
+    before.length + target.length,
+  );
+}
 
 void main() {
   group('Given a target from a Uri', () {
@@ -195,5 +217,126 @@ void main() {
       () => RequestInternal.create(Method.get, null, null),
       throwsArgumentError,
     );
+  });
+
+  for (final form in const [
+    '',
+    '/',
+    '//',
+    '/a',
+    '/a/b',
+    '/a/b/',
+    '/a//b',
+    '/a/./b/../c',
+    '/.',
+    '/..',
+    '/...',
+    '/.a',
+    '/a./b..',
+    '/a%2Fb/c%20d',
+    '/caf%C3%A9',
+    r'/files/a\b',
+    '/p?',
+    '/p?q',
+    '/p?x=1&x=2&y=%C3%A9',
+    '/p?a/b?c',
+    '*',
+    'a/b',
+  ]) {
+    test("Given the target '$form' in a head and from bytes, "
+        'when both are read, '
+        'then their text, bytes, segments and parameters agree.', () {
+      final bytes = _fromBytes(form)..validate();
+      final inHead = _inHead(form)..validate();
+
+      expect(inHead.path, bytes.path);
+      expect(inHead.query, bytes.query);
+      expect(inHead.originForm, bytes.originForm);
+      expect(inHead.pathBytes, bytes.pathBytes);
+      expect(inHead.queryBytes, bytes.queryBytes);
+      expect(inHead.pathSegments, bytes.pathSegments);
+      expect(inHead.queryParametersAll, bytes.queryParametersAll);
+    });
+
+    test("Given the target '$form' in a head and from bytes, "
+        'when the routing path of each is read, '
+        'then the two are equal.', () {
+      final bytes = _fromBytes(form)..validate();
+      final inHead = _inHead(form)..validate();
+
+      expect(inHead.normalizedPath.segments, bytes.normalizedPath.segments);
+    });
+  }
+
+  test('Given a target in a head with dot segments, '
+      'when its routing path is read, '
+      'then they are resolved.', () {
+    final target = _inHead('/a/./b/../c')..validate();
+
+    expect(target.normalizedPath.segments, ['a', 'c']);
+  });
+
+  test('Given a target in a head with an empty segment, '
+      'when its routing path is read, '
+      'then the segment is dropped.', () {
+    final target = _inHead('/a//b/')..validate();
+
+    expect(target.normalizedPath.segments, ['a', 'b']);
+  });
+
+  test('Given a target with a query in a head, '
+      'when its path bytes and query bytes are read, '
+      'then they are views of the head.', () {
+    final head = _bytes('GET /a/b?x=1 HTTP/1.1\r\n\r\n');
+    final target = RequestTarget.fromHead(head, 4, 12);
+
+    final path = target.pathBytes;
+    final query = target.queryBytes!;
+    expect(path.buffer, head.buffer);
+    expect(path.offsetInBytes, 4);
+    expect(query.buffer, head.buffer);
+    expect(query.offsetInBytes, 9);
+  });
+
+  for (final form in ['/a#b', '/a?x=1#b']) {
+    test('Given the target "$form" in a head, '
+        'when validated, '
+        'then it throws a FormatException.', () {
+      final target = _inHead(form);
+
+      expect(target.validate, throwsFormatException);
+    });
+  }
+
+  test('Given a path in a head that does not decode, '
+      'when validated, '
+      'then it throws a FormatException.', () {
+    final target = _inHead('/%D0%C2%BD.zip');
+
+    expect(target.validate, throwsFormatException);
+  });
+
+  test('Given a query in a head that does not decode, '
+      'when validated, '
+      'then it throws a FormatException.', () {
+    final target = _inHead('/?q=%E0%A4');
+
+    expect(target.validate, throwsFormatException);
+  });
+
+  test('Given a head of 8 bytes, '
+      'when a target is taken from 4 to 9 of it, '
+      'then it throws a RangeError.', () {
+    final head = _bytes('GET /a H');
+
+    expect(() => RequestTarget.fromHead(head, 4, 9), throwsRangeError);
+  });
+
+  test('Given a head, '
+      'when a target is taken from 6 to 4 of it, '
+      'then it throws a RangeError.', () {
+    final head = _bytes('GET /a HTTP/1.1');
+
+    expect(() => RequestTarget.fromHead(head, 6, 4), throwsRangeError);
   });
 }

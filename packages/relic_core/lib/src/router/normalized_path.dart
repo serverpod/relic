@@ -134,4 +134,15 @@ extension NormalizedPathInternal on NormalizedPath {
     }
     return NormalizedPath._(segments);
   }
+
+  /// The path of [segments], none of which is empty, `.` or `..`.
+  ///
+  /// The list is used as is, so it must be unmodifiable.
+  static NormalizedPath fromNormalSegments(List<String> segments) {
+    assert(
+      !segments.any((s) => s.isEmpty || s == '.' || s == '..'),
+      'a segment the router must not see',
+    );
+    return NormalizedPath._(segments);
+  }
 }
