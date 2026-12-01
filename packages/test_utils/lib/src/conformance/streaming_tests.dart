@@ -91,6 +91,26 @@ void streamingTests(AdapterConformance conformance) {
     expect(response.bodyBytes, _pattern(_bigLength));
   });
 
+  test('Given a streamed response whose body stays open, '
+      'when the body produces a chunk, '
+      'then the client receives the chunk.', () async {
+    final body = StreamController<Uint8List>();
+    addTearDown(body.close);
+    await serve((req) => Response.ok(body: Body.fromDataStream(body.stream)));
+    final client = http.Client();
+    addTearDown(client.close);
+    final received = client
+        .send(http.Request('GET', server!.url))
+        .then((response) => response.stream.first);
+
+    body.add(Uint8List.fromList([1, 2, 3]));
+
+    await expectLater(
+      received.timeout(const Duration(seconds: 5)),
+      completion([1, 2, 3]),
+    );
+  });
+
   test('Given a streamed response, '
       'when the body stream fails after the head went out, '
       'then the connection drops and no 500 is sent', () async {
