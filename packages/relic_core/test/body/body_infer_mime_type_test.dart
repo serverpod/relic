@@ -71,6 +71,22 @@ void main() {
     });
   }
 
+  for (final (content, contentType) in [
+    ('Just some plain text', 'text/plain; charset=utf-8'),
+    ('{"key": "value"}', 'application/json; charset=utf-8'),
+    ('<!DOCTYPE html><html></html>', 'text/html; charset=utf-8'),
+    ('<?xml version="1.0"?><root></root>', 'application/xml; charset=utf-8'),
+  ]) {
+    test(
+      'Given the content ${jsonEncode(content)} without explicit mimeType or encoding, '
+      'when the type of its Body.fromString is written as a header value, '
+      'then it is $contentType.',
+      () {
+        expect(Body.fromString(content).bodyType?.toHeaderValue(), contentType);
+      },
+    );
+  }
+
   test('Given JSON content with explicit mimeType, '
       'when Body.fromString is called, '
       'then it uses the explicit mimeType', () {
