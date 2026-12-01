@@ -9,6 +9,8 @@ part of 'router.dart';
 /// - [MethodMiss]: A route exists for the path, but not for the HTTP method
 sealed class LookupResult<T extends Object> {
   const LookupResult();
+
+  RouterMatch<T>? get _matchOrNull => null;
 }
 
 /// Base class for lookup failures.
@@ -57,6 +59,9 @@ final class RouterMatch<T extends Object>
   RouterMatch._(this._match, this.method, this.value);
 
   @override
+  RouterMatch<T> get _matchOrNull => this;
+
+  @override
   Parameters get parameters => _match.parameters;
 
   @override
@@ -84,4 +89,14 @@ extension LookupResultExtension<T extends Object> on LookupResult<T> {
   /// Throws a [TypeError] if this is not a [RouterMatch].
   /// Only use this when you've already verified the lookup succeeded.
   TrieMatch<T> get asMatch => this as RouterMatch<T>;
+}
+
+/// What the routing middleware asks of a [LookupResult], not exported from
+/// relic_core.dart.
+extension LookupResultInternal<T extends Object> on LookupResult<T> {
+  /// This result when it is a [RouterMatch], else null.
+  ///
+  /// The result answers by dispatch. An `is RouterMatch<T>` is a test
+  /// against the type argument, made for every request.
+  RouterMatch<T>? get matchOrNull => _matchOrNull;
 }

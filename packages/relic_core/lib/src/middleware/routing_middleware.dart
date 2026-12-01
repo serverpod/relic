@@ -16,10 +16,9 @@ part 'path_params.dart';
 
 final _routingContext = ContextProperty<RouterMatch<Object>>();
 
-final _routerProperty = ContextProperty<RelicRouter>('router');
-
-/// The routing middleware that routed the request, kept for [forwardTo] so
-/// a forwarded request is routed with the same options as the original.
+/// The routing middleware that routed the request to a handler. Its router
+/// is the request's [RoutingRequestEx.router], and [forwardTo] routes a
+/// forwarded request with its options.
 final _routingProperty = ContextProperty<_RoutingMiddlewareBuilder<Handler>>();
 
 /// Creates middleware that routes requests using the provided [router].
@@ -82,6 +81,8 @@ Middleware routeWith<T extends Object>(
 
 bool _isSubtype<S, T>() => <S>[] is List<T>;
 
+Handler _itself(Handler handler) => handler;
+
 class _RoutingMiddlewareBuilder<T extends Object> {
   final Router<T> _router;
   final bool backtrack;
@@ -92,6 +93,12 @@ class _RoutingMiddlewareBuilder<T extends Object> {
   /// exposed to them. Decided once: the check allocates.
   final bool _routesHandlers = _isSubtype<T, Handler>();
 
+  /// This builder as what [_routingProperty] holds, or null when the
+  /// routed values are not handlers.
+  late final _RoutingMiddlewareBuilder<Handler>? _ofHandlers = _routesHandlers
+      ? this as _RoutingMiddlewareBuilder<Handler>
+      : null;
+
   _RoutingMiddlewareBuilder(
     this._router, {
     this.backtrack = true,
@@ -101,7 +108,9 @@ class _RoutingMiddlewareBuilder<T extends Object> {
     if (toHandler != null) {
       _toHandler = toHandler;
     } else if (_routesHandlers) {
-      _toHandler = (x) => x as Handler;
+      // One cast of the function, where a closure that casts its argument
+      // would test the routed value of every request.
+      _toHandler = _itself as Handler Function(T);
     }
     ArgumentError.checkNotNull(_toHandler, 'toHandler');
   }
@@ -116,6 +125,14 @@ class _RoutingMiddlewareBuilder<T extends Object> {
   }
 
   static Result _notFound(Request _) => Response.notFound();
+
+  /// The 405 for a path with routes for [allowed] and none for the
+  /// request's method.
+  ///
+  /// A function of its own, so its closure captures nothing of [call]'s
+  /// handler. A capture there costs every request a context.
+  static Response _methodNotAllowed(Set<Method> allowed) =>
+      Response(405, headers: Headers.build((mh) => mh.allow = allowed));
 
   /// Passes a sync handler's response through without a Future, so a
   /// route that answers synchronously reaches the adapter without a
@@ -136,23 +153,16 @@ class _RoutingMiddlewareBuilder<T extends Object> {
               NormalizedPathInternal.fromPathSegments(req.target.pathSegments),
               backtrack: backtrack,
             );
-      switch (result) {
-        case MethodMiss():
-          return Response(
-            405,
-            headers: Headers.build((mh) => mh.allow = result.allowed),
-          );
-        case PathMiss():
-          return next(req);
-        case final RouterMatch<T> match:
-          _routingContext[req] = match;
-          if (_routesHandlers) {
-            _routerProperty[req] = _router as RelicRouter;
-            _routingProperty[req] = this as _RoutingMiddlewareBuilder<Handler>;
-          }
-          final handler = _toHandler(match.value);
-          return handler(req);
+      final match = result.matchOrNull;
+      if (match == null) {
+        if (result is MethodMiss<T>) return _methodNotAllowed(result.allowed);
+        return next(req);
       }
+      _routingContext.store(req, match);
+      final routing = _ofHandlers;
+      if (routing != null) _routingProperty.store(req, routing);
+      final handler = _toHandler(match.value);
+      return handler(req);
     };
   }
 }
@@ -209,7 +219,7 @@ extension RoutingRequestEx on Request {
   /// The [RelicRouter] that routed this request, if available.
   ///
   /// Returns `null` if the request was not routed through a [RelicRouter].
-  RelicRouter? get router => _routerProperty[this];
+  RelicRouter? get router => _routingProperty[this]?._router;
 }
 
 /// Extension on [Request] for forwarding requests through the current router.

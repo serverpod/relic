@@ -84,7 +84,9 @@ class ContextProperty<T extends Object> {
   ///
   /// Associates the [value] with the [request], allowing it
   /// to be retrieved later using [get] or `operator []`.
-  void operator []=(Request request, T? value) {
+  void operator []=(Request request, T? value) => _set(request, value);
+
+  void _set(Request request, Object? value) {
     final slots = request.properties;
     if (_slot >= slots.length) {
       if (value == null) return;
@@ -93,4 +95,16 @@ class ContextProperty<T extends Object> {
     }
     slots[_slot] = value;
   }
+}
+
+/// A write for relic's own properties, not exported from relic_core.dart.
+extension ContextPropertyInternal<T extends Object> on ContextProperty<T> {
+  /// Sets [value] for [request] as `[]=` does, without the test of [value]
+  /// against the property's own type argument.
+  ///
+  /// `[]=` makes that test for every value, since a variable of type
+  /// `ContextProperty<Object>` may hold a property of a narrower type. Use
+  /// this write only on a property that is always held under the type it
+  /// was created with.
+  void store(Request request, T value) => _set(request, value);
 }
