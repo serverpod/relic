@@ -44,15 +44,28 @@ void addressTests(AdapterConformance conformance) {
   test('Given a server on any IPv6 address with v6Only, '
       'when a client connects over the IPv4 loopback, '
       'then the connection is refused', () async {
-    server = await conformance.serve(
-      _ok,
-      address: InternetAddress.anyIPv6,
-      v6Only: true,
-    );
+    // An IPv6 only listener leaves its port free on IPv4, where something
+    // else may listen, as another test's server does. A listener that took
+    // IPv4 as well would accept on every port.
+    SocketException? refusal;
+    for (var i = 0; i < 3 && refusal == null; i++) {
+      await server?.close(force: true);
+      server = await conformance.serve(
+        _ok,
+        address: InternetAddress.anyIPv6,
+        v6Only: true,
+      );
+      try {
+        final socket = await Socket.connect(
+          InternetAddress.loopbackIPv4,
+          server!.port,
+        );
+        socket.destroy();
+      } on SocketException catch (e) {
+        refusal = e;
+      }
+    }
 
-    await expectLater(
-      Socket.connect(InternetAddress.loopbackIPv4, server!.port),
-      throwsA(isA<SocketException>()),
-    );
+    expect(refusal, isNotNull);
   });
 }
