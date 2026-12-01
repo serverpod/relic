@@ -36,6 +36,9 @@ extension ResponseExIo on Response {
       body.consume();
       httpResponse.add(bytes);
     } else {
+      // dart:io holds up to 8 KB back while it buffers, and flush() does
+      // not send it. A chunk would wait for the ones after it.
+      httpResponse.bufferOutput = false;
       await httpResponse.addStream(body.read());
     }
     await httpResponse.flush();
