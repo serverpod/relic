@@ -29,6 +29,9 @@ extension ResponseExIo on Response {
     final bytes = body.bytes;
     if (!framing.sendBody) {
       body.consume(); // a body is read once, sent or not
+      // An empty stream writes the head. On close() dart:io would add a
+      // zero Content-Length first, wrong on a 204 or 304 (RFC 9110 8.6).
+      await httpResponse.addStream(const Stream.empty());
     } else if (bytes != null) {
       body.consume();
       httpResponse.add(bytes);
