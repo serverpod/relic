@@ -25,8 +25,11 @@ final class MapHeaderStore extends MutableHeaderStore {
   @override
   Iterable<String> values(HeaderName name) => _fields[name] ?? const <String>[];
 
+  // A response that sets no header is still asked for the names its
+  // framing depends on, and an empty map hashes each of them and probes.
   @override
-  bool contains(HeaderName name) => _fields.containsKey(name);
+  bool contains(HeaderName name) =>
+      _fields.isNotEmpty && _fields.containsKey(name);
 
   @override
   int get fieldCount {

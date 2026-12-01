@@ -101,6 +101,14 @@ void main() {
     });
   });
 
+  test('Given a MapHeaderStore with no fields, '
+      'when it is asked whether it contains a name, '
+      'then it does not.', () {
+    final store = MapHeaderStore();
+
+    expect(store.contains(HeaderName.host), isFalse);
+  });
+
   test('Given a map of fields with mixed-case keys, '
       'when a store is built from it, '
       'then names are looked up and merged case-insensitively', () {
