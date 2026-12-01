@@ -394,20 +394,16 @@ final class PathTrie<T extends Object> {
   /// parameters if a matching path is found, otherwise returns `null`.
   TrieMatch<T>? lookup(NormalizedPath normalizedPath, {bool backtrack = true}) {
     return backtrack
-        ? _lookupRecursive(
-            _root,
-            normalizedPath,
-            0,
-            _root.map,
-            <Symbol, String>{},
-          )
+        ? _lookupRecursive(_root, normalizedPath, 0, _root.map, null)
         : _lookupIterative(normalizedPath);
   }
 
   /// The parameters a match keeps, unmodifiable: [_noParameters] when there
   /// are none.
-  static Parameters _keep(Parameters parameters) =>
-      parameters.isEmpty ? _noParameters : UnmodifiableMapView(parameters);
+  static Parameters _keep(Parameters? parameters) =>
+      parameters == null || parameters.isEmpty
+      ? _noParameters
+      : UnmodifiableMapView(parameters);
 
   static const Parameters _noParameters = {};
 
@@ -416,7 +412,7 @@ final class PathTrie<T extends Object> {
     NormalizedPath normalizedPath,
     int index,
     T Function(T)? currentMap,
-    Parameters parameters,
+    Parameters? parameters,
   ) {
     final segments = normalizedPath.segments;
 
@@ -448,14 +444,17 @@ final class PathTrie<T extends Object> {
 
     final segment = segments[index];
 
-    TrieMatch<T>? next(_TrieNode<T> node, T Function(T)? map) =>
-        _lookupRecursive(node, normalizedPath, index + 1, map, parameters);
-
     // Try literal match first
     final child = node.children[segment];
     if (child != null) {
       final newMap = _composeMap(currentMap, child.map);
-      final result = next(child, newMap);
+      final result = _lookupRecursive(
+        child,
+        normalizedPath,
+        index + 1,
+        newMap,
+        parameters,
+      );
       if (result != null) return result;
       // Fall through to try dynamic segment
     }
@@ -480,17 +479,32 @@ final class PathTrie<T extends Object> {
           );
         }
       } else if (dynamicSegment is _Parameter<T>) {
-        final prev = parameters[dynamicSegment.symbol];
-        parameters[dynamicSegment.symbol] = segment;
-        final result = next(dynamicNode, newMap);
+        // The first parameter of a walk makes the map. A walk over
+        // literal segments alone never needs one.
+        final captured = parameters ?? <Symbol, String>{};
+        final prev = captured[dynamicSegment.symbol];
+        captured[dynamicSegment.symbol] = segment;
+        final result = _lookupRecursive(
+          dynamicNode,
+          normalizedPath,
+          index + 1,
+          newMap,
+          captured,
+        );
         if (result != null) return result;
         if (prev == null) {
-          parameters.remove(dynamicSegment.symbol);
+          captured.remove(dynamicSegment.symbol);
         } else {
-          parameters[dynamicSegment.symbol] = prev;
+          captured[dynamicSegment.symbol] = prev;
         }
       } else {
-        return next(dynamicNode, newMap);
+        return _lookupRecursive(
+          dynamicNode,
+          normalizedPath,
+          index + 1,
+          newMap,
+          parameters,
+        );
       }
     }
 
