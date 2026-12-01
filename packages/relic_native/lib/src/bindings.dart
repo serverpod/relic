@@ -57,14 +57,24 @@ final class HeaderSlot extends Struct {
 
 /// Mirrors `ExchangeView` in src/abi.zig.
 ///
-/// Field order and types must match. The layout test checks the sizes.
+/// Field order and types must match. The remote address is the one
+/// exception, 16 bytes there and two words here. abi.zig asserts that the
+/// bytes start on a multiple of 8, as the words do. The layout test checks
+/// the sizes.
 final class ExchangeView extends Struct {
   /// The exchange's small values in one word, laid out as `ExchangeBits`
   /// in src/abi.zig.
   @Uint64()
   external int bits;
-  @Array(16)
-  external Array<Uint8> remoteAddr;
+
+  /// The first eight bytes of the remote address, which is 4 or 16 bytes
+  /// in network order, as the word that holds them.
+  @Uint64()
+  external int remoteAddrLow;
+
+  /// The last eight bytes of the remote address.
+  @Uint64()
+  external int remoteAddrHigh;
   external Pointer<Uint8> head;
   @Uint32()
   external int headLen;
