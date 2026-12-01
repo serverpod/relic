@@ -158,10 +158,11 @@ final class NativeAdapter implements Adapter {
   /// link, so one comes and goes with a few field writes.
   final _inFlight = LinkedList<NativeExchange>();
 
-  /// Connections a handler took over, as raw channels or WebSockets. They
-  /// are no longer exchanges the drain waits for, but still connections a
-  /// forced close drops.
-  final _hijacked = <NativeExchange>{};
+  /// The exchanges whose connection a handler took over, as a raw channel
+  /// or a WebSocket.
+  ///
+  /// A graceful close does not wait for them. A forced close aborts them.
+  final _hijacked = LinkedList<NativeExchange>();
 
   /// Exchanges by the address of their native view, for the events the
   /// native side posts about one exchange. Only those that can get one
@@ -633,8 +634,8 @@ final class NativeAdapter implements Adapter {
   }
 
   void _finished(NativeExchange exchange) {
-    _inFlight.remove(exchange);
-    _hijacked.remove(exchange);
+    // The list it is in, [_inFlight] or [_hijacked].
+    exchange.list?.remove(exchange);
     if (exchange._expectsEvents) _byAddress.remove(exchange._address);
     if (_inFlight.isEmpty) _settle(_drained);
   }
