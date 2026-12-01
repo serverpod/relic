@@ -291,6 +291,22 @@ void framingTests(AdapterConformance conformance) {
       expect(rest, 'abcd');
     });
   });
+
+  for (final status in [204, 304]) {
+    test('Given a handler that answers $status, '
+        'when a client sends a GET, '
+        'then the response announces no Content-Length.', () async {
+      await serve((_) => Response(status));
+
+      final reply = await raw(
+        'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
+      );
+
+      final head = splitHead(reply).head;
+      expect(head, startsWith('HTTP/1.1 $status'));
+      expect(head.toLowerCase(), isNot(contains('content-length')));
+    });
+  }
 }
 
 /// The options of every Connection line in [head], lowercased, as one list
