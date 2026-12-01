@@ -896,7 +896,18 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
   @override
   Request toRequest(RequestFactory create) {
     final headers = Headers.fromStore(ByteHeaderStore(_head, _slots));
-    final (target, scheme, authority) = _parseTarget();
+    final RequestTarget target;
+    String? scheme;
+    String? authority;
+    if (_targetLen != 0 && _head[_targetOff] == 0x2f) {
+      target = RequestTarget.fromHead(
+        _head,
+        _targetOff,
+        _targetOff + _targetLen,
+      );
+    } else {
+      (target, scheme, authority) = _parseAbsoluteTarget();
+    }
     return create(
       method,
       this,
@@ -923,63 +934,49 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
     localPort: _localPort,
   );
 
-  /// The target bytes as a [RequestTarget], split at the first `?`, with
-  /// the scheme and authority an absolute-form target carries.
+  /// A target that does not start with `/` as a [RequestTarget], with the
+  /// scheme and authority its absolute form carries.
   ///
   /// An origin server uses those over the Host header (RFC 9112 3.2.2).
   /// The fragment and decoding checks are the target's own. The asterisk
   /// and authority forms are not served. They throw, and the core answers
   /// 400, as the dart:io adapter does.
-  (RequestTarget, String?, String?) _parseTarget() {
+  (RequestTarget, String, String) _parseAbsoluteTarget() {
     final end = _targetOff + _targetLen;
-    var pathStart = _targetOff;
-    String? scheme;
-    String? authority;
-    if (_targetLen == 0 || _head[_targetOff] != 0x2f) {
-      final text = String.fromCharCodes(_head, _targetOff, end);
-      final schemeEnd = text.indexOf('://');
-      if (schemeEnd <= 0 ||
-          !_schemePattern.hasMatch(text.substring(0, schemeEnd))) {
-        throw FormatException(
-          'Not an origin-form or absolute-form request target',
-          text,
-        );
-      }
-      scheme = text.substring(0, schemeEnd).toLowerCase();
-      var authorityEnd = schemeEnd + 3;
-      while (authorityEnd < text.length &&
-          text.codeUnitAt(authorityEnd) != 0x2f &&
-          text.codeUnitAt(authorityEnd) != 0x3f) {
-        authorityEnd++;
-      }
-      authority = text.substring(schemeEnd + 3, authorityEnd);
-      if (authority.isEmpty) {
-        throw FormatException(
-          'An absolute-form request target has an authority',
-          text,
-        );
-      }
-      pathStart = _targetOff + authorityEnd;
+    final text = String.fromCharCodes(_head, _targetOff, end);
+    final schemeEnd = text.indexOf('://');
+    if (schemeEnd <= 0 ||
+        !_schemePattern.hasMatch(text.substring(0, schemeEnd))) {
+      throw FormatException(
+        'Not an origin-form or absolute-form request target',
+        text,
+      );
     }
-    var query = end;
-    for (var i = pathStart; i < end; i++) {
-      if (_head[i] == 0x3f) {
-        query = i;
-        break;
-      }
+    final scheme = text.substring(0, schemeEnd).toLowerCase();
+    var authorityEnd = schemeEnd + 3;
+    while (authorityEnd < text.length &&
+        text.codeUnitAt(authorityEnd) != 0x2f &&
+        text.codeUnitAt(authorityEnd) != 0x3f) {
+      authorityEnd++;
     }
-    // An absolute-form target with an empty path is the root.
-    final path = pathStart == query
-        ? _rootPath
-        : Uint8List.sublistView(_head, pathStart, query);
-    return (
-      RequestTarget.fromBytes(
-        path,
-        query == end ? null : Uint8List.sublistView(_head, query + 1, end),
-      ),
-      scheme,
-      authority,
-    );
+    final authority = text.substring(schemeEnd + 3, authorityEnd);
+    if (authority.isEmpty) {
+      throw FormatException(
+        'An absolute-form request target has an authority',
+        text,
+      );
+    }
+    final pathStart = _targetOff + authorityEnd;
+    // An empty path is the root, and what follows it is the query.
+    final target = pathStart == end
+        ? RequestTarget.fromBytes(_rootPath)
+        : _head[pathStart] == 0x3f
+        ? RequestTarget.fromBytes(
+            _rootPath,
+            Uint8List.sublistView(_head, pathStart + 1, end),
+          )
+        : RequestTarget.fromHead(_head, pathStart, end);
+    return (target, scheme, authority);
   }
 
   static final _schemePattern = RegExp(r'^[A-Za-z][A-Za-z0-9+.-]*$');
