@@ -119,4 +119,31 @@ void main() {
 
     expect(reply, startsWith('HTTP/1.1 400'));
   });
+
+  test('Given an absolute-form target without a path, when it is sent, '
+      'then the URL has the root path.', () async {
+    await serve(InternetAddress.loopbackIPv4);
+
+    final reply = await send(
+      InternetAddress.loopbackIPv4,
+      'GET http://a.example HTTP/1.1\r\nHost: b.example\r\n'
+      'Connection: close\r\n\r\n',
+    );
+
+    expect(splitHead(reply).body, 'http://a.example/');
+  });
+
+  test('Given an absolute-form target with a query and no path, '
+      'when it is sent, '
+      'then the URL has the root path and the query.', () async {
+    await serve(InternetAddress.loopbackIPv4);
+
+    final reply = await send(
+      InternetAddress.loopbackIPv4,
+      'GET http://a.example?y=1 HTTP/1.1\r\nHost: b.example\r\n'
+      'Connection: close\r\n\r\n',
+    );
+
+    expect(splitHead(reply).body, 'http://a.example/?y=1');
+  });
 }
