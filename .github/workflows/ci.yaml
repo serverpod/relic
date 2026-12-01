@@ -44,6 +44,7 @@ jobs:
         run: dart pub get
 
       - name: Verify Formatting
+        if: matrix.dart_sdk == 'stable'
         run: dart format --output=none --set-exit-if-changed .
 
       - name: Analyze (downgraded)
