@@ -286,13 +286,12 @@ class _HotReloader {
     final wsUri = (await Service.getInfo()).serverWebSocketUri;
     if (wsUri != null) {
       final vmService = await vmi.vmServiceConnectUri(wsUri.toString());
-      const streamId = vm.EventStreams.kIsolate;
-      return vmService.onIsolateEvent
-          .asBroadcastStream(
-            onListen: (_) => vmService.streamListen(streamId),
-            onCancel: (_) => vmService.streamCancel(streamId),
-          )
-          .where((e) => e.kind == vm.EventKind.kIsolateReload);
+      // The subscription outlives the apps. The VM service can handle one
+      // app's cancel after the next app's listen.
+      await vmService.streamListen(vm.EventStreams.kIsolate);
+      return vmService.onIsolateEvent.where(
+        (e) => e.kind == vm.EventKind.kIsolateReload,
+      );
     }
     return null; // no vm service available
   }
