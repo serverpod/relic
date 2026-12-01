@@ -59,18 +59,10 @@ final class HeaderSlot extends Struct {
 ///
 /// Field order and types must match. The layout test checks the sizes.
 final class ExchangeView extends Struct {
-  @Uint8()
-  external int method;
-  @Uint8()
-  external int version;
-  @Uint8()
-  external int keepAlive;
-  @Uint8()
-  external int remoteFamily;
-  @Uint16()
-  external int remotePort;
-  @Uint16()
-  external int localPort;
+  /// The exchange's small values in one word, laid out as `ExchangeBits`
+  /// in src/abi.zig.
+  @Uint64()
+  external int bits;
   @Array(16)
   external Array<Uint8> remoteAddr;
   external Pointer<Uint8> head;
@@ -90,8 +82,6 @@ final class ExchangeView extends Struct {
   /// Nonzero when the peer went away while the exchange was parked.
   @Uint8()
   external int peerGone;
-  @Uint8()
-  external int bodyStreamed;
 
   /// Nonzero when a write of the streamed response failed.
   @Uint8()

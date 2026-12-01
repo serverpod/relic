@@ -1049,12 +1049,15 @@ fn serveRequests(c: *Connection) !void {
 
         const ex = &c.ex;
         ex.init(r, .{
-            .method = dartMethod(method).?,
-            .version = version,
-            .keep_alive = @intFromBool(keep_alive),
-            .remote_family = if (peer.getFamily() == .ipv4) 4 else 6,
-            .remote_port = peer.getPort(),
-            .local_port = local_port,
+            .bits = .{
+                .method = dartMethod(method).?,
+                .version = version,
+                .remote_port = peer.getPort(),
+                .local_port = local_port,
+                .keep_alive = keep_alive,
+                .body_streamed = stream_body,
+                .remote_v6 = peer.getFamily() == .ipv6,
+            },
             .remote_addr = peerBytes(peer),
             .head = &buffers.head_copy,
             .head_len = @intCast(head.len),
@@ -1064,7 +1067,6 @@ fn serveRequests(c: *Connection) !void {
             .headers = &buffers.slots,
             .body = if (body) |b| b.ptr else null,
             .body_len = if (body) |b| b.len else (content_length orelse 0),
-            .body_streamed = @intFromBool(stream_body),
             .scratch = if (w.end == 0) w.buffer.ptr else null,
             .scratch_cap = @intCast(w.buffer.len),
         });

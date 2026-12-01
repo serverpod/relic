@@ -550,7 +550,7 @@ test "state_machine: the body timeout ends a streamed body that never comes, pip
     try tickUntil(r, 2000, c, isWatched);
     respondInline(a, no_content);
     const b = try tickForExchange(r);
-    try std.testing.expectEqual(1, b.body_streamed);
+    try std.testing.expect(b.bits.body_streamed);
     var into: [64]u8 = undefined;
     const body = try readStreamedBody(r, b, &into);
     try std.testing.expectEqual(2, body.status);
@@ -1186,7 +1186,7 @@ test "state_machine: a streamed body of known length reaches Dart in chunks, who
     const writer = try std.Thread.spawn(.{}, writeLarge, .{ client, total });
     defer writer.join();
     const v = try tickForExchange(r);
-    try std.testing.expectEqual(1, v.body_streamed);
+    try std.testing.expect(v.bits.body_streamed);
     const into = try std.testing.allocator.alloc(u8, total);
     defer std.testing.allocator.free(into);
     const body = try readStreamedBody(r, v, into);
@@ -1927,7 +1927,7 @@ test "state_machine: a streamed body and a response over several records cross T
     const thread = try client.start();
     defer thread.join();
     const v = try tickForExchange(r);
-    try std.testing.expectEqual(1, v.body_streamed);
+    try std.testing.expect(v.bits.body_streamed);
     const into = try gpa.alloc(u8, total);
     defer gpa.free(into);
     const got = try readStreamedBody(r, v, into);

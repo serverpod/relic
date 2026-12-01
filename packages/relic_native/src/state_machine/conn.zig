@@ -913,12 +913,15 @@ pub const Conn = struct {
         c.keep_alive = req.keep_alive;
         const peer = c.stream.socket.address.ip;
         c.view = .{
-            .method = http.dartMethod(req.method).?,
-            .version = if (req.version == .@"HTTP/1.0") 0 else 1,
-            .keep_alive = @intFromBool(req.keep_alive),
-            .remote_family = if (peer.getFamily() == .ipv4) 4 else 6,
-            .remote_port = peer.getPort(),
-            .local_port = r.server.bound_port.load(.acquire),
+            .bits = .{
+                .method = http.dartMethod(req.method).?,
+                .version = if (req.version == .@"HTTP/1.0") 0 else 1,
+                .remote_port = peer.getPort(),
+                .local_port = r.server.bound_port.load(.acquire),
+                .keep_alive = req.keep_alive,
+                .body_streamed = stream_body,
+                .remote_v6 = peer.getFamily() == .ipv6,
+            },
             .remote_addr = peerBytes(peer),
             .head = head.ptr,
             .head_len = @intCast(head.len),
@@ -928,7 +931,6 @@ pub const Conn = struct {
             .headers = &buffers.slots,
             .body = null,
             .body_len = if (stream_body) content_length orelse 0 else 0,
-            .body_streamed = @intFromBool(stream_body),
             .scratch = &buffers.write,
             .scratch_cap = buffers.write.len,
         };
