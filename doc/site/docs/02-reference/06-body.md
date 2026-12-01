@@ -72,7 +72,7 @@ Liftoff!
 
 There is no `content-length` this time. The stream does not know how long it will be, so Relic sends the body with chunked transfer encoding, in which each piece of the body carries its own length and an empty piece marks the end. curl strips those lengths before it prints. That framing is part of HTTP/1.1, so an HTTP/1.0 client gets the body ended by closing the connection instead. When you do know the length, pass it as `contentLength`, and the response gets a `content-length` header and no chunks.
 
-With the dart:io adapter, the four lines of the countdown reach the client together, after a second and a half. The adapter buffers the output of a streamed body, and sends small pieces when more data has gathered or the stream has ended. Large pieces, such as the blocks a file is read in, go out while the stream is still running. For events that must arrive the moment they happen, the [Handlers](./01-handlers.md#taking-over-the-connection) page writes them on a hijacked connection.
+The four lines arrive half a second apart, as the handler produced them. Relic sends each piece of a streamed body when the stream delivers it, and does not wait for more. Every piece costs a write to the connection, though. A stream of many tiny pieces is cheaper when the handler gathers them into larger ones first.
 
 ## Files, opened only when needed
 
