@@ -44,6 +44,9 @@ Future<bool> _refusedWithin(int port, Duration limit) async {
       probe.destroy();
     } on SocketException {
       return true;
+    } on OSError {
+      // dart:io does not wrap an error that arrives during the connect in
+      // a SocketException. A reset is not yet a refusal.
     }
     await Future<void>.delayed(const Duration(milliseconds: 10));
   }
