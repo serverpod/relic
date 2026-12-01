@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:relic_core/relic_core.dart';
 import 'package:relic_core/src/context/result.dart' show RequestInternal;
 import 'package:relic_core/src/middleware/routing_middleware.dart'
@@ -997,4 +999,34 @@ void main() {
       'then they are empty', () {
     expect(_request('/report').registeredMethods, isEmpty);
   });
+
+  for (final form in ['/users/123', '/users/./123']) {
+    test('Given a parameter route and the target "$form" in a head, '
+        'when a request with that target is routed, '
+        'then the handler of the route gets 123 as the parameter.', () async {
+      Map<Symbol, String>? parameters;
+      final router = RelicRouter()
+        ..get('/users/:id', (req) {
+          parameters = req.rawPathParameters;
+          return Response(200);
+        });
+      const before = 'GET ';
+      final head = ascii.encode('$before$form HTTP/1.1\r\n\r\n');
+      final request = RequestInternal.create(
+        Method.get,
+        null,
+        null,
+        target: RequestTarget.fromHead(
+          head,
+          before.length,
+          before.length + form.length,
+        ),
+        authority: 'localhost',
+      );
+
+      await routeWith(router)(respondWith((_) => Response(404)))(request);
+
+      expect(parameters, {#id: '123'});
+    });
+  }
 }

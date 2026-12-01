@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../accessor/accessor.dart';
+import '../adapter/request_target.dart';
 import '../context/result.dart';
 import '../handler/handler.dart';
 import '../headers/headers.dart';
@@ -150,7 +151,7 @@ class _RoutingMiddlewareBuilder<T extends Object> {
             )
           : _router.lookupPath(
               req.method,
-              NormalizedPathInternal.fromPathSegments(req.target.pathSegments),
+              req.target.normalizedPath,
               backtrack: backtrack,
             );
       final match = result.matchOrNull;
