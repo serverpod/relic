@@ -157,6 +157,12 @@ pub fn peerBytes(peer: zio.net.IpAddress) [16]u8 {
 /// The bytes of an IMF-fixdate (RFC 9110 5.6.7).
 pub const http_date_len = 29;
 
+// Dart's ExchangeView reads remote_addr as two 64-bit words, which it
+// aligns to 8. The bytes here align to 1.
+comptime {
+    std.debug.assert(@offsetOf(ExchangeView, "remote_addr") % 8 == 0);
+}
+
 // test/bindings_layout_test.dart records the same size for the Dart
 // struct, so a field added on one side alone fails there or here.
 test "ExchangeView: the size the Dart binding records" {

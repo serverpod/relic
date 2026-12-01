@@ -811,7 +811,11 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
   bool get _keepAlive => _bits & _keepAliveBit != 0;
   bool get _bodyStreamed => _bits & _bodyStreamedBit != 0;
 
-  final Uint8List _remoteAddress;
+  /// The two words of the view that hold the remote address.
+  ///
+  /// Its bytes are built when the connection info is asked for.
+  final int _remoteLow;
+  final int _remoteHigh;
   final Uint8List _head;
   final Int32List _slots;
   final int _targetOff;
@@ -847,7 +851,8 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
   ) : _view = view,
       _address = view.address,
       _bits = ref.bits,
-      _remoteAddress = _addressBytes(ref),
+      _remoteLow = ref.remoteAddrLow,
+      _remoteHigh = ref.remoteAddrHigh,
       _head = Uint8List.fromList(ref.head.asTypedList(ref.headLen)),
       _slots = Int32List.fromList(
         ref.headers.cast<Int32>().asTypedList(ref.headerCount * 4),
@@ -861,13 +866,12 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
     assert(_bits & (_bodyReadBit | _expectsEventsBit) == 0);
   }
 
-  static Uint8List _addressBytes(native.ExchangeView view) {
-    final length = view.bits & _remoteV6Bit == 0 ? 4 : 16;
-    final bytes = Uint8List(length);
-    for (var i = 0; i < length; i++) {
-      bytes[i] = view.remoteAddr[i];
-    }
-    return bytes;
+  /// The remote address, 4 bytes of IPv4 or 16 of IPv6 in network order.
+  Uint8List _addressBytes() {
+    final words = ByteData(16)
+      ..setUint64(0, _remoteLow, Endian.host)
+      ..setUint64(8, _remoteHigh, Endian.host);
+    return words.buffer.asUint8List(0, _bits & _remoteV6Bit == 0 ? 4 : 16);
   }
 
   @override
@@ -913,7 +917,7 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
 
   ConnectionInfo _connectionInfo() => ConnectionInfo(
     remote: SocketAddress(
-      address: IPAddress.fromBytes(_remoteAddress),
+      address: IPAddress.fromBytes(_addressBytes()),
       port: _remotePort,
     ),
     localPort: _localPort,
