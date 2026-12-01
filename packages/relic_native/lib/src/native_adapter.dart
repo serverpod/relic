@@ -759,6 +759,14 @@ enum _Stage {
 /// memory, so the [Request] built from it is plain Dart data with no
 /// lifetime tied to the connection. A streamed body is the exception. Its
 /// chunks are pulled while the handler runs.
+///
+/// The object stays within 240 bytes, the most the Dart VM allocates
+/// inline. On a 64-bit target that is 29 fields, with the links and the
+/// type argument of [LinkedListEntry] and the fields of [ExchangeEndState]
+/// counted. A bigger one is allocated by a call into the runtime, once a
+/// request. An AOT micro-test put that at 68 ns an object against 25 ns.
+/// The exchange packs its small numbers and flags into [_bits] to stay
+/// within the 29.
 final class NativeExchange extends LinkedListEntry<NativeExchange>
     with ExchangeEndState
     implements AdapterExchange {
@@ -778,18 +786,36 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
   NativeWebSocket? _webSocket;
 
   Completer<void>? _cancelled;
-  final int _method;
-  final int _version;
-  final bool _keepAlive;
+
+  /// The request's small numbers and the exchange's flags in one word.
+  ///
+  /// The word is the view's own, `ExchangeBits` in src/abi.zig, and the
+  /// constants below name its bits. The method takes the low byte. The
+  /// native side leaves [_bodyReadBit] and [_expectsEventsBit] clear, and
+  /// only they are set after the constructor.
+  int _bits;
+  static const _versionShift = 8;
+  static const _remotePortShift = 16;
+  static const _localPortShift = 32;
+  static const _keepAliveBit = 1 << 48;
+  static const _bodyStreamedBit = 1 << 49;
+  static const _bodyReadBit = 1 << 50;
+  static const _expectsEventsBit = 1 << 51;
+  static const _remoteV6Bit = 1 << 52;
+
+  int get _method => _bits & 0xff;
+  int get _version => (_bits >> _versionShift) & 0xff;
+  int get _remotePort => (_bits >> _remotePortShift) & 0xffff;
+  int get _localPort => (_bits >> _localPortShift) & 0xffff;
+  bool get _keepAlive => _bits & _keepAliveBit != 0;
+  bool get _bodyStreamed => _bits & _bodyStreamedBit != 0;
+
   final Uint8List _remoteAddress;
-  final int _remotePort;
-  final int _localPort;
   final Uint8List _head;
   final Int32List _slots;
   final int _targetOff;
   final int _targetLen;
   final Uint8List? _body;
-  final bool _bodyStreamed;
   final int _bodyLen;
 
   /// The inbound body stream, while a streamed request body is being
@@ -797,7 +823,7 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
   StreamController<Uint8List>? _inbound;
 
   /// Whether the streamed request body was pulled to its end.
-  var _bodyRead = false;
+  bool get _bodyRead => _bits & _bodyReadBit != 0;
 
   /// The outbound body subscription, while a streamed response goes out.
   StreamSubscription<Uint8List>? _outbound;
@@ -819,26 +845,23 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
     native.ExchangeView ref,
   ) : _view = view,
       _address = view.address,
-      _method = ref.method,
-      _version = ref.version,
-      _keepAlive = ref.keepAlive != 0,
+      _bits = ref.bits,
       _remoteAddress = _addressBytes(ref),
-      _remotePort = ref.remotePort,
-      _localPort = ref.localPort,
       _head = Uint8List.fromList(ref.head.asTypedList(ref.headLen)),
       _slots = Int32List.fromList(
         ref.headers.cast<Int32>().asTypedList(ref.headerCount * 4),
       ),
       _targetOff = ref.targetOff,
       _targetLen = ref.targetLen,
-      _bodyStreamed = ref.bodyStreamed != 0,
       _bodyLen = ref.bodyLen,
       _body = ref.body == nullptr || ref.bodyLen == 0
           ? null
-          : Uint8List.fromList(ref.body.asTypedList(ref.bodyLen));
+          : Uint8List.fromList(ref.body.asTypedList(ref.bodyLen)) {
+    assert(_bits & (_bodyReadBit | _expectsEventsBit) == 0);
+  }
 
   static Uint8List _addressBytes(native.ExchangeView view) {
-    final length = view.remoteFamily == 4 ? 4 : 16;
+    final length = view.bits & _remoteV6Bit == 0 ? 4 : 16;
     final bytes = Uint8List(length);
     for (var i = 0; i < length; i++) {
       bytes[i] = view.remoteAddr[i];
@@ -993,7 +1016,7 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
         }
         switch (status.value) {
           case 1:
-            _bodyRead = true;
+            _bits |= _bodyReadBit;
             unawaited(controller.close());
           case 2:
             controller.addError(
@@ -1428,7 +1451,7 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
     }
   }
 
-  var _expectsEvents = false;
+  bool get _expectsEvents => _bits & _expectsEventsBit != 0;
 
   /// Lists the exchange for the events the native side posts about it.
   ///
@@ -1438,7 +1461,7 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
   /// memory is never listed.
   void _expectEvents() {
     if (_expectsEvents) return;
-    _expectsEvents = true;
+    _bits |= _expectsEventsBit;
     _adapter._byAddress[_address] = this;
   }
 

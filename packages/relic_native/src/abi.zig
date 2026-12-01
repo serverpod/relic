@@ -75,14 +75,42 @@ pub const HeaderSlot = extern struct {
     value_len: u32,
 };
 
-/// What Dart sees. Offsets are into `head`.
-pub const ExchangeView = extern struct {
+/// The small values of an exchange in one word, the first of
+/// ExchangeView. NativeExchange in lib/src/native_adapter.dart takes it
+/// with one load and reads the same bits.
+pub const ExchangeBits = packed struct(u64) {
     method: u8, // see dartMethod
     version: u8, // 0 = HTTP/1.0, 1 = HTTP/1.1
-    keep_alive: u8,
-    remote_family: u8, // 4 or 6
     remote_port: u16,
     local_port: u16,
+    keep_alive: bool,
+    /// The body was not read inline. Dart pulls it with relic_read_chunk.
+    body_streamed: bool,
+    /// Left clear. Dart keeps two flags of its own here, in its copy of
+    /// the word.
+    dart: u2 = 0,
+    /// `remote_addr` holds the 16 bytes of an IPv6 address, not the 4 of
+    /// an IPv4 one.
+    remote_v6: bool,
+    _: u11 = 0,
+};
+
+// The bit constants of NativeExchange are these offsets. A field moved
+// here moves there too.
+comptime {
+    std.debug.assert(@bitOffsetOf(ExchangeBits, "method") == 0);
+    std.debug.assert(@bitOffsetOf(ExchangeBits, "version") == 8);
+    std.debug.assert(@bitOffsetOf(ExchangeBits, "remote_port") == 16);
+    std.debug.assert(@bitOffsetOf(ExchangeBits, "local_port") == 32);
+    std.debug.assert(@bitOffsetOf(ExchangeBits, "keep_alive") == 48);
+    std.debug.assert(@bitOffsetOf(ExchangeBits, "body_streamed") == 49);
+    std.debug.assert(@bitOffsetOf(ExchangeBits, "dart") == 50);
+    std.debug.assert(@bitOffsetOf(ExchangeBits, "remote_v6") == 52);
+}
+
+/// What Dart sees. Offsets are into `head`.
+pub const ExchangeView = extern struct {
+    bits: ExchangeBits,
     remote_addr: [16]u8, // 4 or 16 bytes, network order
     head: [*]const u8,
     head_len: u32,
@@ -98,8 +126,6 @@ pub const ExchangeView = extern struct {
     /// reached EOF or a body read failed while the exchange was parked.
     /// Dart completes `cancelled` on it.
     peer_gone: u8 = 0,
-    /// The body was not read inline. Dart pulls it with relic_read_chunk.
-    body_streamed: u8 = 0,
     /// A write of the streamed response failed. Dart stops feeding it.
     write_failed: u8 = 0,
     /// Outbound chunks written so far, for Dart's flow control.
