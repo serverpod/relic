@@ -76,12 +76,11 @@ void main() {
     () async {
       final adapter = await NativeAdapter.bind(InternetAddress.loopbackIPv4);
       addTearDown(() => adapter.close(force: true));
-      final errors = <Object>[];
+      final thrown = Completer<Object>();
       final exchanges = StreamController<AdapterExchange>();
-      runZonedGuarded(
-        () => adapter.start(exchanges.add),
-        (error, _) => errors.add(error),
-      );
+      runZonedGuarded(() => adapter.start(exchanges.add), (error, _) {
+        if (!thrown.isCompleted) thrown.complete(error);
+      });
       final next = StreamIterator(exchanges.stream);
       Future<AdapterExchange> nextExchange() async {
         expect(
@@ -108,6 +107,7 @@ void main() {
       // Long enough for the drain to run out of work and park the reactor,
       // so one tick takes up what follows. It starts the response's writer
       // before it reads the socket, so the throw comes first in the batch.
+      // On Windows the writer can resume in a later tick, after the bytes.
       await Future<void>.delayed(const Duration(milliseconds: 50));
 
       hijacker.write('ping');
@@ -121,7 +121,10 @@ void main() {
         utf8.decode(await bytes.timeout(const Duration(seconds: 3))),
         'ping',
       );
-      expect(errors, isNotEmpty);
+      expect(
+        await thrown.future.timeout(const Duration(seconds: 3)),
+        isA<StateError>().having((e) => e.message, 'message', 'resume failed'),
+      );
     },
   );
 
