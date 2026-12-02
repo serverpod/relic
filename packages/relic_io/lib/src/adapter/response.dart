@@ -4,6 +4,7 @@ import 'package:relic_core/adapter.dart';
 import 'package:relic_core/relic_core.dart';
 
 import 'http_response_extension.dart';
+import 'ready_chunks.dart';
 
 extension ResponseExIo on Response {
   /// Writes the response to an [HttpResponse].
@@ -39,7 +40,7 @@ extension ResponseExIo on Response {
       // dart:io holds up to 8 KB back while it buffers, and flush() does
       // not send it. A chunk would wait for the ones after it.
       httpResponse.bufferOutput = false;
-      await httpResponse.addStream(body.read());
+      await httpResponse.addStream(joinReadyChunks(body.read()));
     }
     await httpResponse.flush();
 
