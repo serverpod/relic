@@ -305,6 +305,65 @@ void main() {
   });
 
   test('Given an upgraded connection, '
+      'when the client sends text and binary messages of 0 to 20000 bytes in one go, '
+      'then the handler receives each as sent and in order.', () async {
+    await serve();
+    final client = await _Client.connect(server.port);
+    final socket = await upgraded.future;
+    Uint8List bytes(int length) =>
+        Uint8List.fromList(List.generate(length, (i) => (i * 7) & 0xff));
+    final sent = <WebSocketEvent>[
+      TextDataReceived('bl\u00e5b\u00e6rgr\u00f8d \u{1F389}'),
+      BinaryDataReceived(bytes(0)),
+      TextDataReceived(''),
+      BinaryDataReceived(bytes(125)),
+      TextDataReceived('x' * 126),
+      BinaryDataReceived(bytes(5000)),
+      TextDataReceived('y' * 16376),
+      BinaryDataReceived(bytes(16377)),
+      TextDataReceived('z' * 20000),
+      BinaryDataReceived(bytes(3)),
+      TextDataReceived('last'),
+    ];
+
+    for (final event in sent) {
+      switch (event) {
+        case TextDataReceived(:final text):
+          client.send(1, utf8.encode(text));
+        case BinaryDataReceived(:final data):
+          client.send(2, data);
+        case CloseReceived():
+          break;
+      }
+    }
+
+    await expectLater(socket.events, emitsInOrder(sent));
+    client.destroy();
+  });
+
+  test('Given a binary message the handler holds on to, '
+      'when the client sends another of the same length, '
+      'then the first still has the bytes it came with.', () async {
+    await serve();
+    final client = await _Client.connect(server.port);
+    final socket = await upgraded.future;
+    final events = StreamIterator(socket.events);
+
+    client.send(2, List.filled(64, 0x11));
+    await events.moveNext();
+    final first = events.current as BinaryDataReceived;
+    client.send(2, List.filled(64, 0x22));
+    await events.moveNext();
+
+    expect(first.data, List.filled(64, 0x11));
+    expect(
+      events.current,
+      BinaryDataReceived(Uint8List(64)..fillRange(0, 64, 0x22)),
+    );
+    client.destroy();
+  });
+
+  test('Given an upgraded connection, '
       'when the handler sends two messages and closes with 1000 in one go, '
       'then the client gets both messages and then the close frame.', () async {
     await serve();
