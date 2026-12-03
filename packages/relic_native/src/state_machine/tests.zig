@@ -1459,6 +1459,26 @@ test "state_machine: a WebSocket hands Dart the peer's message and frames what D
     try tickUntilNoConnections(r);
 }
 
+test "state_machine: a WebSocket hands Dart each message of a peer that waits for the answer to the one before" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    var into: [16]u8 = undefined;
+    for (0..32) |_| {
+        try sendFrame(ws.client, 1, "tick", true);
+        try std.testing.expectEqualStrings("tick", (try tickForMessage(r, ws.v, &into)).bytes);
+        try sendFromDart(ws.v, 1, "tock");
+        try tickForResponse(r, ws.client, &.{ 0x81, 4, 't', 'o', 'c', 'k' });
+    }
+
+    ws.client.close();
+    try std.testing.expectEqual(5, (try tickForMessage(r, ws.v, &into)).kind);
+    try tickForLastEvent(r, ws.v);
+    try tickUntilNoConnections(r);
+}
+
 test "state_machine: a WebSocket answers a ping between the fragments of a message, then hands Dart the message whole" {
     const srv = try testBind(test_options);
     const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
