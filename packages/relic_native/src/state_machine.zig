@@ -102,6 +102,10 @@ pub fn takeInbound(v: *ExchangeView) ?*conn.Chunk {
     return connOf(v).popInbound();
 }
 
+pub fn takeBatch(v: *ExchangeView) ?[]u8 {
+    return connOf(v).takeBatch();
+}
+
 pub fn inboundTaken(v: *ExchangeView, chunk: *conn.Chunk) void {
     const c = connOf(v);
     c.reactor.gpa.destroy(chunk);

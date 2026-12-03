@@ -1392,10 +1392,16 @@ final class NativeExchange extends LinkedListEntry<NativeExchange>
     final length = _adapter._chunkLength;
     final kind = _adapter._chunkStatus;
     try {
-      while (native.wsRead(view, data, length, kind) != 0) {
+      while (true) {
+        final got = native.wsRead(view, data, length, kind);
+        if (got == 0) return;
         final pointer = data.value;
         // The handler below may read another message into `length`.
         final size = length.value;
+        if (got == 2) {
+          // Nothing is queued behind the messages left in place.
+          return socket._onBatch(pointer.asTypedList(size));
+        }
         final bytes = pointer == nullptr ? _noBytes : pointer.asTypedList(size);
         final message = _WsKind.of(kind.value);
         try {

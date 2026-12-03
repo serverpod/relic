@@ -82,6 +82,31 @@ final class NativeWebSocket extends RelicWebSocketBase {
     }
   }
 
+  /// Delivers the messages the native side left in place in [batch].
+  ///
+  /// Each is a record and then its payload. The record is the kind, the
+  /// bytes from the record to the payload, and the payload's length as
+  /// four little-endian bytes. [batch] views memory the native side
+  /// reuses at its next tick, so every payload is copied out of it.
+  void _onBatch(Uint8List batch) {
+    var at = 0;
+    while (at < batch.length) {
+      final start = at + batch[at + 1];
+      final end =
+          start +
+          (batch[at + 2] |
+              batch[at + 3] << 8 |
+              batch[at + 4] << 16 |
+              batch[at + 5] << 24);
+      if (_WsKind.of(batch[at]) == _WsKind.text) {
+        addEvent(TextDataReceived(utf8.decoder.convert(batch, start, end)));
+      } else {
+        addEvent(BinaryDataReceived(batch.sublist(start, end)));
+      }
+      at = end;
+    }
+  }
+
   /// Fails the socket with [error]. The connection ends after.
   void _fail(Object error) => addError(error);
 

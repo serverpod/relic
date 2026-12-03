@@ -438,7 +438,13 @@ external bool _wsSend(
   int opcode,
 );
 
-/// Takes the next message from the peer. Returns 0 when none is queued.
+/// Takes what the peer sent.
+///
+/// Returns 1 for the next message, with its bytes at [data], freed with
+/// [free], and its kind at [kind]. Returns 2 for the messages a read left
+/// in place, which come after every other message: [data] and [length]
+/// are their records back to back, valid until the next tick and never
+/// freed. Returns 0 when nothing is queued.
 @Native<
   Uint8 Function(
     Pointer<ExchangeView>,

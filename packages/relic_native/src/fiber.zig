@@ -254,6 +254,13 @@ pub fn takeInbound(v: *ExchangeView) ?*Chunk {
     return @fieldParentPtr("node", node);
 }
 
+/// Null: the fiber core hands Dart every message as a chunk of its own
+/// and leaves none in place.
+pub fn takeBatch(v: *ExchangeView) ?[]u8 {
+    _ = v;
+    return null;
+}
+
 pub fn inboundTaken(v: *ExchangeView, chunk: *Chunk) void {
     const ex: *Exchange = @fieldParentPtr("view", v);
     ex.reactor.gpa.destroy(chunk);
