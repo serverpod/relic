@@ -1410,12 +1410,35 @@ fn openWebSocket(r: *Reactor, srv: *Server, deflate: bool) !struct { client: Tes
 /// A masked client frame with `payload`, written into `buf`.
 fn clientFrame(buf: []u8, opcode: u8, payload: []const u8, fin: bool) []const u8 {
     const mask = [4]u8{ 0x37, 0xfa, 0x21, 0x3d };
-    std.debug.assert(payload.len < 126);
     buf[0] = @as(u8, if (fin) 0x80 else 0) | opcode;
-    buf[1] = 0x80 | @as(u8, @intCast(payload.len));
-    @memcpy(buf[2..6], &mask);
-    for (payload, 0..) |b, i| buf[6 + i] = b ^ mask[i & 3];
-    return buf[0 .. 6 + payload.len];
+    var at: usize = 2;
+    if (payload.len < 126) {
+        buf[1] = 0x80 | @as(u8, @intCast(payload.len));
+    } else {
+        buf[1] = 0x80 | 126;
+        std.mem.writeInt(u16, buf[2..4], @intCast(payload.len), .big);
+        at = 4;
+    }
+    @memcpy(buf[at..][0..4], &mask);
+    at += 4;
+    for (payload, 0..) |b, i| buf[at + i] = b ^ mask[i & 3];
+    return buf[0 .. at + payload.len];
+}
+
+/// Appends a masked client frame with `payload` to `frames`.
+fn appendFrame(frames: *std.ArrayListUnmanaged(u8), opcode: u8, payload: []const u8, fin: bool) !void {
+    const buf = try frames.addManyAsSlice(std.testing.allocator, 8 + payload.len);
+    const frame = clientFrame(buf, opcode, payload, fin);
+    frames.shrinkRetainingCapacity(frames.items.len - buf.len + frame.len);
+}
+
+/// Ticks until relic_ws_read gives a message of `kind` with `bytes`.
+fn expectMessage(r: *Reactor, v: *ExchangeView, kind: u8, bytes: []const u8) !void {
+    const into = try std.testing.allocator.alloc(u8, 1 << 16);
+    defer std.testing.allocator.free(into);
+    const message = try tickForMessage(r, v, into);
+    try std.testing.expectEqual(kind, message.kind);
+    try std.testing.expectEqualSlices(u8, bytes, message.bytes);
 }
 
 /// Writes a masked client frame with `payload`.
@@ -1542,6 +1565,148 @@ test "state_machine: a WebSocket sends a burst of 402 small frames from Dart, a 
     try std.testing.expectEqual(5, (try tickForMessage(r, ws.v, &into)).kind);
     try tickForLastEvent(r, ws.v);
     try tickUntilNoConnections(r);
+}
+
+test "state_machine: a WebSocket hands Dart the messages of one write in order, with a ping, a fragmented one and one of 20000 bytes among them" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    var frames: std.ArrayListUnmanaged(u8) = .empty;
+    defer frames.deinit(std.testing.allocator);
+    const big: [20000]u8 = @splat('b');
+    try appendFrame(&frames, 1, "one", true);
+    try appendFrame(&frames, 2, "", true);
+    try appendFrame(&frames, 9, "p", true);
+    try appendFrame(&frames, 1, "two", true);
+    try appendFrame(&frames, 1, "he", false);
+    try appendFrame(&frames, 0, "llo", true);
+    try appendFrame(&frames, 2, "three", true);
+    try appendFrame(&frames, 2, &big, true);
+    try appendFrame(&frames, 1, "four", true);
+    try ws.client.writeAll(frames.items);
+
+    try expectMessage(r, ws.v, 1, "one");
+    try expectMessage(r, ws.v, 2, "");
+    try expectMessage(r, ws.v, 1, "two");
+    try expectMessage(r, ws.v, 1, "hello");
+    try expectMessage(r, ws.v, 2, "three");
+    try expectMessage(r, ws.v, 2, &big);
+    try expectMessage(r, ws.v, 1, "four");
+    try tickForResponse(r, ws.client, &.{ 0x8a, 1, 'p' });
+    m.api.relic_abort(ws.v);
+    try tickForLastEvent(r, ws.v);
+}
+
+test "state_machine: a WebSocket hands Dart the messages before a text that is not UTF-8, then the 1007 it failed with" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    var frames: std.ArrayListUnmanaged(u8) = .empty;
+    defer frames.deinit(std.testing.allocator);
+    try appendFrame(&frames, 1, "fine", true);
+    try appendFrame(&frames, 2, &.{ 0xff, 0xfe }, true);
+    // Unmasked a second time, these bytes read as the text "Vz".
+    try appendFrame(&frames, 1, &.{ 'a', 0x80 }, true);
+    try appendFrame(&frames, 1, "never", true);
+    try ws.client.writeAll(frames.items);
+
+    try expectMessage(r, ws.v, 1, "fine");
+    try expectMessage(r, ws.v, 2, &.{ 0xff, 0xfe });
+    try expectMessage(r, ws.v, 4, [_]u8{ 0x03, 0xef } ++ "Text is not valid UTF-8");
+    try tickForResponse(r, ws.client, [_]u8{ 0x88, 25, 0x03, 0xef } ++ "Text is not valid UTF-8");
+    try tickForLastEvent(r, ws.v);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a WebSocket fails a text that is not UTF-8 with 1007 and hands Dart nothing of it" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    // Unmasked a second time, these bytes read as the text "Vz".
+    try sendFrame(ws.client, 1, &.{ 'a', 0x80 }, true);
+
+    try expectMessage(r, ws.v, 4, [_]u8{ 0x03, 0xef } ++ "Text is not valid UTF-8");
+    try tickForResponse(r, ws.client, [_]u8{ 0x88, 25, 0x03, 0xef } ++ "Text is not valid UTF-8");
+    try tickForLastEvent(r, ws.v);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a WebSocket hands Dart the messages before the peer's close in one write, then the close" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    var frames: std.ArrayListUnmanaged(u8) = .empty;
+    defer frames.deinit(std.testing.allocator);
+    try appendFrame(&frames, 1, "last", true);
+    try appendFrame(&frames, 2, "words", true);
+    try appendFrame(&frames, 8, &.{ 0x03, 0xe8 }, true);
+    try ws.client.writeAll(frames.items);
+
+    try expectMessage(r, ws.v, 1, "last");
+    try expectMessage(r, ws.v, 2, "words");
+    try expectMessage(r, ws.v, 3, &.{ 0x03, 0xe8 });
+    try tickForResponse(r, ws.client, &.{ 0x88, 2, 0x03, 0xe8 });
+    try tickForLastEvent(r, ws.v);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a WebSocket hands Dart a message whose frame comes in two writes, between the ones around it" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    var frames: std.ArrayListUnmanaged(u8) = .empty;
+    defer frames.deinit(std.testing.allocator);
+    try appendFrame(&frames, 1, "whole", true);
+    const cut = frames.items.len + 9;
+    try appendFrame(&frames, 1, "in two writes", true);
+    try appendFrame(&frames, 2, "after", true);
+
+    try ws.client.writeAll(frames.items[0..cut]);
+    try expectMessage(r, ws.v, 1, "whole");
+    try ws.client.writeAll(frames.items[cut..]);
+    try expectMessage(r, ws.v, 1, "in two writes");
+    try expectMessage(r, ws.v, 2, "after");
+    m.api.relic_abort(ws.v);
+    try tickForLastEvent(r, ws.v);
+}
+
+test "state_machine: a WebSocket hands Dart the 3000 messages of one burst in order" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    var frames: std.ArrayListUnmanaged(u8) = .empty;
+    defer frames.deinit(std.testing.allocator);
+    var text: [12]u8 = undefined;
+    for (0..3000) |i| {
+        _ = try std.fmt.bufPrint(&text, "message {d:0>4}", .{i});
+        try appendFrame(&frames, if (i % 3 == 0) 2 else 1, &text, true);
+    }
+    try ws.client.writeAll(frames.items);
+
+    for (0..3000) |i| {
+        _ = try std.fmt.bufPrint(&text, "message {d:0>4}", .{i});
+        try expectMessage(r, ws.v, if (i % 3 == 0) 2 else 1, &text);
+    }
+    m.api.relic_abort(ws.v);
+    try tickForLastEvent(r, ws.v);
 }
 
 test "state_machine: a WebSocket answers a ping between the fragments of a message, then hands Dart the message whole" {
