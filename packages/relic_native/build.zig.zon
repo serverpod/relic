@@ -10,10 +10,11 @@
             .url = "git+https://github.com/nielsenko/zio#10896900fae60dfe816b6fd1cb7a08f4f4f71dd1",
             .hash = "zio-0.20.1-xHbVVNedMgDOaNWxiA9RpZ3NlMeso_eWXzoPcSbWJ6qT",
         },
-        // lalinsky's ztls, the TLS protocol in Zig on AWS-LC's libcrypto.
+        // lalinsky's ztls, the TLS protocol in Zig on AWS-LC's libcrypto,
+        // with a session over AWS-LC's libssl until that is upstream.
         .ztls = .{
-            .url = "git+https://github.com/lalinsky/ztls?ref=v0.2.1#a367bac13af75c3c8c4b428cacbd584fd828f813",
-            .hash = "ztls-0.2.1-kXOuzkXFCwD3bWm1745QXL056y6OnFOoYqiRh9VHLTPO",
+            .url = "git+https://github.com/nielsenko/ztls?ref=relic-fc485bce#fc485bce916a87669143f7e209fe3510574aa901",
+            .hash = "ztls-0.3.0-kXOuzhh3DADFmzYLPDpCHSywUa1hLa1WRMdNCpHQIw1c",
             .lazy = true,
         },
         .zlib = .{
