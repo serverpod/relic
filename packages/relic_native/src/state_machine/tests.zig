@@ -1479,6 +1479,27 @@ test "state_machine: a WebSocket hands Dart each message of a peer that waits fo
     try tickUntilNoConnections(r);
 }
 
+test "state_machine: a WebSocket sends the frames Dart hands over between two ticks whole and in order" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    const long: [200]u8 = @splat('x');
+    try sendFromDart(ws.v, 1, "one");
+    try std.testing.expect(m.api.relic_ws_send(ws.v, null, 0, 2));
+    try sendFromDart(ws.v, 1, &long);
+    try sendFromDart(ws.v, 2, "two");
+    try tickForResponse(r, ws.client, [_]u8{ 0x81, 3 } ++ "one" ++ [_]u8{ 0x82, 0 } ++
+        [_]u8{ 0x81, 126, 0, 200 } ++ long ++ [_]u8{ 0x82, 3 } ++ "two");
+
+    var into: [16]u8 = undefined;
+    ws.client.close();
+    try std.testing.expectEqual(5, (try tickForMessage(r, ws.v, &into)).kind);
+    try tickForLastEvent(r, ws.v);
+    try tickUntilNoConnections(r);
+}
+
 test "state_machine: a WebSocket answers a ping between the fragments of a message, then hands Dart the message whole" {
     const srv = try testBind(test_options);
     const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;

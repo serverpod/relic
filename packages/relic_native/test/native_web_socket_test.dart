@@ -273,6 +273,59 @@ void main() {
     client.destroy();
   });
 
+  test('Given an upgraded connection, '
+      'when the handler sends text and binary messages of 0 to 5000 bytes in one go, '
+      'then the client gets every frame as sent and in order.', () async {
+    await serve();
+    final client = await _Client.connect(server.port);
+    final socket = await upgraded.future;
+    final sent = <(int opcode, List<int> payload)>[
+      (1, utf8.encode('first')),
+      (1, const []),
+      (2, const [1, 2, 3]),
+      (1, utf8.encode('x' * 200)),
+      (2, List.generate(5000, (i) => (i * 7) & 0xff)),
+      (1, utf8.encode('last')),
+    ];
+
+    for (final (opcode, payload) in sent) {
+      if (opcode == 1) {
+        socket.sendText(utf8.decode(payload));
+      } else {
+        socket.sendBytes(Uint8List.fromList(payload));
+      }
+    }
+
+    for (final (opcode, payload) in sent) {
+      final frame = (await client.next())!;
+      expect(frame.opcode, opcode);
+      expect(frame.payload, payload);
+    }
+    client.destroy();
+  });
+
+  test('Given an upgraded connection, '
+      'when the handler sends two messages and closes with 1000 in one go, '
+      'then the client gets both messages and then the close frame.', () async {
+    await serve();
+    final client = await _Client.connect(server.port);
+    final socket = await upgraded.future;
+
+    socket.sendText('one');
+    socket.sendText('two');
+    final closed = socket.close(1000, 'done');
+
+    expect(utf8.decode((await client.next())!.payload), 'one');
+    expect(utf8.decode((await client.next())!.payload), 'two');
+    final close = (await client.next())!;
+    expect(close.opcode, 8);
+    expect(close.payload, [0x03, 0xe8, ...utf8.encode('done')]);
+    client.send(8, const [0x03, 0xe8]);
+    await closed;
+    await socket.done;
+    expect(await client.next(), isNull);
+  });
+
   test('Given an upgraded connection whose handler echoes every message, '
       'when the client sends 200 messages, '
       'then it gets every echo in order', () async {
@@ -476,6 +529,34 @@ void main() {
       expect(long.payload.length, lessThan(100));
       client.destroy();
     });
+
+    test(
+      'when the server sends a message over the threshold between two under it in one go, '
+      'then the three arrive in order, and only the one over it compressed with RSV1.',
+      () async {
+        await serve(compression: const WebSocketCompression(threshold: 100));
+        final client = await _Client.connect(
+          server.port,
+          extensions: 'permessage-deflate; client_max_window_bits',
+        );
+        final socket = await upgraded.future;
+
+        socket.sendText('short');
+        socket.sendText('x' * 1000);
+        socket.sendText('brief');
+
+        final short = (await client.next())!;
+        expect(short.rsv1, isFalse);
+        expect(utf8.decode(short.payload), 'short');
+        final long = (await client.next())!;
+        expect(long.rsv1, isTrue);
+        expect(long.payload.length, lessThan(100));
+        final brief = (await client.next())!;
+        expect(brief.rsv1, isFalse);
+        expect(utf8.decode(brief.payload), 'brief');
+        client.destroy();
+      },
+    );
 
     test('when the client sends a compressed message, '
         'then the handler gets it inflated.', () async {
