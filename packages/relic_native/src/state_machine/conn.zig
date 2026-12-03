@@ -223,8 +223,8 @@ pub const Conn = struct {
     shut: ev.NetShutdown = undefined,
     close_op: ev.NetClose = undefined,
     recv_busy: bool = false,
-    /// The receive about to be posted waits on a peer that sends nothing
-    /// until it has the response. See recvFlags.
+    /// The receive about to be posted waits on a peer that has likely
+    /// sent nothing yet. See postRecvQuiet and recvFlags.
     recv_poll_first: bool = false,
     /// The last read from the socket came back short, so it left nothing
     /// queued. See recvFlags.
@@ -535,6 +535,15 @@ pub const Conn = struct {
             return;
         }
         c.postRecvInto(buffers.read[c.rend..]);
+    }
+
+    /// postRecv while the peer has likely sent nothing yet, since Dart took
+    /// the connection over and has all the peer sent. The receive then
+    /// waits for readiness before it tries the socket, see recvFlags.
+    fn postRecvQuiet(c: *Conn) void {
+        c.recv_poll_first = true;
+        defer c.recv_poll_first = false;
+        c.postRecv();
     }
 
     fn postRecvInto(c: *Conn, into: []u8) void {
@@ -1670,15 +1679,16 @@ pub const Conn = struct {
     }
 
     /// Receives more of what the peer of a connection Dart took over
-    /// sends. One that waits with nothing buffered gives its buffers back
+    /// sends. One with nothing buffered waits for readiness before it
+    /// tries the socket, see postRecvQuiet, and gives its buffers back
     /// after rest_after_ms.
     fn takenRecv(c: *Conn, now: i64) void {
         if (c.recv_busy or c.poll_busy) return;
-        if (c.rpos == c.rend) {
-            c.aux_at = now + rest_after_ms;
-            c.schedule();
-        }
-        c.postRecv();
+        // The rest of what is buffered is on its way.
+        if (c.rpos != c.rend) return c.postRecv();
+        c.aux_at = now + rest_after_ms;
+        c.schedule();
+        c.postRecvQuiet();
     }
 
     /// A receive of a connection Dart took over came back.
