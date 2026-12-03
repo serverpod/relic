@@ -173,6 +173,9 @@ const WebSocket = struct {
     close_queued: bool = false,
     /// This side's close frame is out.
     close_written: bool = false,
+    /// The segment and buffer of a run that went out, kept for the next
+    /// run while the connection holds its buffers, see Conn.keepRun.
+    run_spare: ?*Seg = null,
     /// The messages Dart reads in place, see Conn.wsInPlace: where their
     /// records start in `buffers.read`, and the bytes they span. Nothing
     /// more is read or received until Dart took them.
@@ -435,6 +438,7 @@ pub const Conn = struct {
         c.buffers = null;
         if (c.tls) |s| s.giveBuffers();
         c.reactor.giveBuffers(buffers);
+        if (c.web_socket) |s| c.dropSpareRun(s);
     }
 
     /// Whether the connection waits for a request and has none of one.
@@ -2016,7 +2020,7 @@ pub const Conn = struct {
         var small: [10]u8 = undefined;
         const head = ws.frameHead(&small, opcode, payload.len, false);
         if (payload.len > ws_run_max - head.len) return false;
-        const room = c.runRoom(head.len + payload.len) orelse return false;
+        const room = c.runRoom(s, head.len + payload.len) orelse return false;
         @memcpy(room[0..head.len], head);
         @memcpy(room[head.len..], payload);
         return true;
@@ -2024,9 +2028,9 @@ pub const Conn = struct {
 
     /// Room for `n` more bytes in the run openRun gives, which grows for
     /// them. Null when there is no memory.
-    fn runRoom(c: *Conn, n: usize) ?[]u8 {
+    fn runRoom(c: *Conn, s: *WebSocket, n: usize) ?[]u8 {
         std.debug.assert(n <= ws_run_max);
-        const seg = c.openRun(n) orelse return null;
+        const seg = c.openRun(s, n) orelse return null;
         const filled = seg.parts[0].len;
         var buf = seg.owned.?;
         if (filled + n > buf.len) {
@@ -2039,19 +2043,44 @@ pub const Conn = struct {
 
     /// The run at the tail of what Dart handed over since the last tick,
     /// while `n` more bytes keep it within ws_run_max. Else a new, empty
-    /// run there, made for the `n` bytes. Null when there is no memory.
-    fn openRun(c: *Conn, n: usize) ?*Seg {
+    /// run there: the WebSocket's spare, see keepRun, or one made for the
+    /// `n` bytes. Null when there is no memory.
+    fn openRun(c: *Conn, s: *WebSocket, n: usize) ?*Seg {
         if (c.dart_out_tail) |seg| {
             if (seg.run and n <= ws_run_max - seg.parts[0].len) return seg;
         }
-        const seg = c.reactor.gpa.create(Seg) catch return null;
-        const buf = dart_bytes.alloc(u8, runCapacity(n)) catch {
-            c.reactor.gpa.destroy(seg);
-            return null;
+        const seg = s.run_spare orelse made: {
+            const seg = c.reactor.gpa.create(Seg) catch return null;
+            const buf = dart_bytes.alloc(u8, runCapacity(n)) catch {
+                c.reactor.gpa.destroy(seg);
+                return null;
+            };
+            seg.* = .{ .owned = buf, .heap = true, .run = true };
+            break :made seg;
         };
-        seg.* = .{ .parts = .{ buf[0..0], &.{}, &.{} }, .owned = buf, .heap = true, .run = true };
+        s.run_spare = null;
+        seg.parts = .{ seg.owned.?[0..0], &.{}, &.{} };
         c.pushDartSeg(seg);
         return seg;
+    }
+
+    /// Keeps the segment of a run that went out, and its buffer, for the
+    /// WebSocket's next run. One is kept, and only while the connection
+    /// holds its buffers: giveBuffers frees it. False when `seg` is not
+    /// kept.
+    fn keepRun(c: *Conn, seg: *Seg) bool {
+        if (!seg.run or c.stage != .taken or c.buffers == null) return false;
+        const s = c.web_socket.?;
+        if (s.run_spare != null) return false;
+        s.run_spare = seg;
+        return true;
+    }
+
+    fn dropSpareRun(c: *Conn, s: *WebSocket) void {
+        const seg = s.run_spare orelse return;
+        s.run_spare = null;
+        dart_bytes.free(seg.owned.?);
+        c.reactor.gpa.destroy(seg);
     }
 
     /// The bytes a run that holds `need` is made with, or grows to.
@@ -2115,6 +2144,7 @@ pub const Conn = struct {
     }
 
     fn releaseSeg(c: *Conn, s: *Seg) void {
+        if (c.keepRun(s)) return;
         if (s.owned) |bytes| dart_bytes.free(bytes);
         s.owned = null;
         if (s.heap) c.reactor.gpa.destroy(s);

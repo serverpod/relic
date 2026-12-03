@@ -1541,6 +1541,41 @@ test "state_machine: a WebSocket hands Dart each message of a peer that waits fo
     try tickUntilNoConnections(r);
 }
 
+test "state_machine: a WebSocket keeps the run of a frame it sent for the next frame, until it gives its buffers back" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    const c: *Conn = @fieldParentPtr("view", ws.v);
+    var out: [4]*ExchangeView = undefined;
+    var kept: [2]*anyopaque = undefined;
+    for (&kept) |*spare| {
+        try sendFrame(ws.client, 1, "tick", true);
+        try expectMessage(r, ws.v, 1, "tick");
+        try sendFromDart(ws.v, 1, "tock");
+        try tickForResponse(r, ws.client, &.{ 0x81, 4, 't', 'o', 'c', 'k' });
+        const until = deadlineIn(2000);
+        while (c.web_socket.?.run_spare == null and nowMs() < until) {
+            _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+            sleepMs(1);
+        }
+        spare.* = c.web_socket.?.run_spare orelse return error.NoSpareRun;
+    }
+    try std.testing.expectEqual(kept[0], kept[1]);
+
+    const until = deadlineIn(3000);
+    while (c.buffers != null and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        sleepMs(5);
+    }
+    try std.testing.expect(c.buffers == null);
+    try std.testing.expect(c.web_socket.?.run_spare == null);
+    m.api.relic_abort(ws.v);
+    try tickForLastEvent(r, ws.v);
+}
+
 test "state_machine: a WebSocket sends the frames Dart hands over between two ticks whole and in order" {
     const srv = try testBind(test_options);
     const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
