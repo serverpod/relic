@@ -1,4 +1,4 @@
-//! What a reactor of either core is made of besides its connections:
+//! What a reactor is made of besides its connections:
 //! the waiter thread that wakes an idle isolate, the events it has for
 //! Dart, the Date it stamps on responses, the buffers its connections
 //! borrow, and the clock and the std.Io for code that runs outside any

@@ -1,4 +1,4 @@
-//! What the Zig tests of both cores share: the options of a test
+//! What the Zig tests share: the options of a test
 //! server, the PEMs it binds with, the client that talks to it, and a
 //! sleep.
 

@@ -1,8 +1,7 @@
 //! relic_native's state machine core: every connection an explicit state
 //! machine on a zio.ev loop, driven from the Dart isolate's own thread,
 //! with no coroutines and no task to switch to per request. It exports the
-//! C ABI of the fiber core in src/fiber.zig, so lib/src/bindings.dart and
-//! every test run against either.
+//! C ABI that exports.zig declares and lib/src/bindings.dart binds.
 //!
 //! Flow per request, all of it on the isolate thread but the accept:
 //!   acceptor thread: accept -> push the socket to a reactor -> poke its
@@ -31,7 +30,6 @@ pub const ExchangeView = abi.ExchangeView;
 const Conn = conn.Conn;
 const Response = @import("exports.zig").Response;
 
-pub const id = 1;
 pub const Server = server.Server;
 pub const Reactor = reactor.Reactor;
 pub const createReactor = reactor.create;

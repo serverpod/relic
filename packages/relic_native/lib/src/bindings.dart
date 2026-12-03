@@ -129,11 +129,6 @@ final class Stats extends Struct {
 @Native<IntPtr Function(Pointer<Void>)>(symbol: 'relic_init_dart_api')
 external int initDartApi(Pointer<Void> data);
 
-/// The connection core the library is built with: 0 for the fiber core,
-/// 1 for the state machine core.
-@Native<Uint8 Function()>(symbol: 'relic_native_core', isLeaf: true)
-external int nativeCore();
-
 /// The event loop backend the library is built for, by zio's name for it,
 /// such as `epoll`, `io_uring`, `kqueue` or `iocp`.
 @Native<Pointer<Utf8> Function()>(symbol: 'relic_native_backend', isLeaf: true)
@@ -270,8 +265,6 @@ external int reactorClock(Pointer<Void> reactor);
 
 /// The microseconds the last [reactorTick] took, from its start to the
 /// end of its last wait.
-///
-/// The fiber core measures only a tick that was given a wait.
 @Native<Uint32 Function(Pointer<Void>)>(
   symbol: 'relic_reactor_tick_us',
   isLeaf: true,

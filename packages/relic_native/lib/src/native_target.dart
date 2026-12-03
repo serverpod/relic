@@ -96,14 +96,11 @@ final class NativeTarget {
 
   /// Builds the library for this target from source and returns it.
   ///
-  /// [core], when set, is the connection core build.zig builds, `fiber` or
-  /// `state_machine`. [backend], when set, is zio's event loop backend, such
-  /// as `io_uring`.
+  /// [backend], when set, is zio's event loop backend, such as `io_uring`.
   Future<File> build({
     required Uri packageRoot,
     required Uri outputDirectory,
     Uri? cacheDirectory,
-    String? core,
     String? backend,
   }) async {
     final prefix = outputDirectory.resolve('zig-out/$directory/');
@@ -113,7 +110,6 @@ final class NativeTarget {
       zigCpu: zigCpu,
       prefix: prefix,
       cacheRoot: cacheDirectory,
-      core: core,
       backend: backend,
     );
     final built = File.fromUri(
@@ -126,8 +122,8 @@ final class NativeTarget {
   }
 }
 
-/// Runs `zig build` for [zigTriple], and [zigCpu], [core] and [backend] when
-/// set, and installs into [prefix].
+/// Runs `zig build` for [zigTriple], and [zigCpu] and [backend] when set,
+/// and installs into [prefix].
 ///
 /// [cacheRoot], when set, holds zig's local cache. The global cache stays
 /// where zig keeps it. `zig build` takes no flag for it as of 0.17, and
@@ -140,7 +136,6 @@ Future<void> zigBuild({
   String? zigCpu,
   required Uri prefix,
   Uri? cacheRoot,
-  String? core,
   String? backend,
 }) async {
   final zig = await _zigExecutable(packageRoot);
@@ -148,7 +143,6 @@ Future<void> zigBuild({
     'build',
     '-Dtarget=$zigTriple',
     if (zigCpu != null) '-Dcpu=$zigCpu',
-    if (core != null) '-Dcore=$core',
     if (backend != null) '-Dbackend=$backend',
     '--release=fast',
     '-Dstrip=true',

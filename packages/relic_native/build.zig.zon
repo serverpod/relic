@@ -4,21 +4,19 @@
     .fingerprint = 0x538fb26d0ce37fa8,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        // zio with Executor.tick, Loop.adoptThread, io_uring_single_issuer,
-        // ip6_only on a listener and RecvFlags.poll_first, until they are
-        // upstream.
+        // zio with Loop.adoptThread, io_uring_single_issuer, ip6_only on a
+        // listener and RecvFlags.poll_first, until they are upstream.
         .zio = .{
             .url = "git+https://github.com/nielsenko/zio#10896900fae60dfe816b6fd1cb7a08f4f4f71dd1",
             .hash = "zio-0.20.1-xHbVVNedMgDOaNWxiA9RpZ3NlMeso_eWXzoPcSbWJ6qT",
         },
-        // lalinsky's ztls, the TLS protocol in Zig on AWS-LC's libcrypto,
-        // with a session over AWS-LC's libssl until that is upstream.
+        // lalinsky's ztls for its session over AWS-LC's libssl, from
+        // nielsenko's fork until the session is upstream.
         .ztls = .{
             .url = "git+https://github.com/nielsenko/ztls?ref=relic-fc485bce#fc485bce916a87669143f7e209fe3510574aa901",
             .hash = "ztls-0.3.0-kXOuzhh3DADFmzYLPDpCHSywUa1hLa1WRMdNCpHQIw1c",
         },
-        // ianic's tls.zig, for the TLS client of the state machine core's
-        // Zig tests.
+        // ianic's tls.zig, for the TLS client of the Zig tests.
         .tls = .{
             .url = "git+https://github.com/ianic/tls.zig#bd22bcb73f423389441a1de80bf031ef1b623cce",
             .hash = "tls-0.1.0-ER2e0l6qBgDEYo6RBkVZw5UrxOqtI6-OqLwyFJvEr3RK",

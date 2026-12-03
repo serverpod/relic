@@ -7,11 +7,6 @@
 // uses the C allocator for what Dart frees.
 const std = @import("std");
 
-/// The connection core the library is built from: coroutines on zio's
-/// std.Io runtime in src/fiber.zig, or state machines on a zio.ev loop in
-/// src/state_machine.zig. Both export the same C ABI.
-const Core = enum { fiber, state_machine };
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{
@@ -28,11 +23,7 @@ pub fn build(b: *std.Build) void {
     // there and 17% off the CPU a request in the sweep of 2026-11-29.
     const backend: ?[]const u8 = b.option([]const u8, "backend", "zio's event loop backend: poll, linux, epoll, kqueue, io_uring or iocp (default: epoll on Linux, else the platform's)") orelse
         if (target.result.os.tag == .linux) "epoll" else null;
-    const core = b.option(Core, "core", "The connection core: fiber or state_machine (default state_machine)") orelse .state_machine;
-    const root_source = b.path(switch (core) {
-        .fiber => "src/fiber.zig",
-        .state_machine => "src/state_machine.zig",
-    });
+    const root_source = b.path("src/state_machine.zig");
 
     // zio makes an io_uring ring SINGLE_ISSUER unless told not to, and
     // only the thread that made such a ring may enter it. The Dart VM
@@ -48,18 +39,9 @@ pub fn build(b: *std.Build) void {
         // zio allows only with more than one executor per group.
         .scheduling = if (target.result.os.tag == .windows) "pinned" else "single_executor",
     });
-    // Both cores speak TLS through ztls, which builds AWS-LC: the fiber
-    // core through ztls's protocol in Zig, and the state machine core
-    // through its session on AWS-LC's libssl. The state machine core's
-    // tests reach it with tls.zig's client.
-    const ztls = b.dependency("ztls", .{
-        .target = target,
-        .optimize = optimize,
-        .impl = switch (core) {
-            .fiber => "native",
-            .state_machine => "libssl",
-        },
-    });
+    // TLS goes through ztls's session on AWS-LC's libssl, which ztls
+    // builds. The tests reach it with tls.zig's client.
+    const ztls = b.dependency("ztls", .{ .target = target, .optimize = optimize, .impl = .libssl });
 
     // The Dart DL API header, translated once and imported as a module by
     // the library and the tests. @cImport is gone from the language as of

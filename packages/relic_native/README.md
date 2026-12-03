@@ -37,9 +37,10 @@ await app.serveNative(
 ```
 
 The chain holds the server's certificate first, then any intermediates.
-The key is a PKCS#8 key, ECDSA, RSA or Ed25519, or a SEC 1 or PKCS#1 one,
-the `EC PRIVATE KEY` and `RSA PRIVATE KEY` blocks cert-manager writes by
-default. An encrypted key takes its `password`: PKCS#8 under PBES2 with
+The key is a PKCS#8 key, ECDSA on P-256, P-384 or P-521, RSA of at least
+2048 bits or Ed25519, or a SEC 1 or PKCS#1 one, the `EC PRIVATE KEY` and
+`RSA PRIVATE KEY` blocks cert-manager writes by default. An encrypted
+key takes its `password`: PKCS#8 under PBES2 with
 PBKDF2 and AES-128-CBC or AES-256-CBC, or a key block behind OpenSSL's
 `DEK-Info` headers with the same ciphers, as `openssl pkcs8`,
 `openssl genpkey` and `openssl ec -aes256` write them. An empty password

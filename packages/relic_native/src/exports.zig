@@ -1,6 +1,6 @@
-//! The C ABI of relic_native, which lib/src/bindings.dart binds, declared
-//! once for both cores. A call does its work here when both cores do the
-//! same, and hands it to the core otherwise. A core's root file is the
+//! The C ABI of relic_native, which lib/src/bindings.dart binds. A call
+//! does its work here when it needs no connection, and hands it to the
+//! core otherwise. The core's root file, src/state_machine.zig, is the
 //! `Core` of `Abi(Core)`, and exports its calls with `exportAll`.
 
 const std = @import("std");
@@ -52,7 +52,6 @@ pub fn exportAll(comptime Api: type) void {
 
 /// The calls of the core `Core`, which gives:
 ///
-/// - `id`, what relic_native_core answers,
 /// - `Server` and `Reactor`, a Reactor holding its server.Shared as
 ///   `shared`, its Events as `events` and its Server as `server`,
 /// - `createReactor`, `stopReactor`, `destroyReactor`, `tick`,
@@ -72,12 +71,6 @@ pub fn Abi(comptime Core: type) type {
             // Every isolate that binds calls this. Dart_InitializeApiDL fills
             // the same function pointers each time, so repeats are harmless.
             return dart.Dart_InitializeApiDL(data);
-        }
-
-        /// The connection core this library is built with: 0 for the fiber
-        /// core, 1 for the state machine core.
-        pub fn relic_native_core() callconv(.c) u8 {
-            return Core.id;
         }
 
         /// The event loop backend this library is built for, by zio's
@@ -154,9 +147,6 @@ pub fn Abi(comptime Core: type) type {
             const srv = r.server;
             srv.detach(&r.shared);
             Core.destroyReactor(r);
-            // Counted out only now: a fiber reactor's runtime polls the
-            // server's loop group until its deinit, so the server has to
-            // outlive it.
             srv.leave();
         }
 
@@ -192,16 +182,14 @@ pub fn Abi(comptime Core: type) type {
             return r.events.take(out, max);
         }
 
-        /// The reactor's monotonic clock in microseconds. The state
-        /// machine core answers with its loop's last reading, the end of
-        /// the last tick's wait, and reads no clock for it.
+        /// The reactor's monotonic clock in microseconds: its loop's last
+        /// reading, the end of the last tick's wait. It reads no clock.
         pub fn relic_reactor_clock_us(r: *Reactor) callconv(.c) i64 {
             return Core.clockUs(r);
         }
 
         /// The microseconds the last relic_reactor_tick took from its
-        /// start to the end of its last wait. The fiber core measures
-        /// only a tick that was given a wait, and answers 0 for another.
+        /// start to the end of its last wait.
         pub fn relic_reactor_tick_us(r: *Reactor) callconv(.c) u32 {
             return Core.tickUs(r);
         }

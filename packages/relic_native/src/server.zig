@@ -1,7 +1,7 @@
-//! The server both cores share: the listener of a server group and its
+//! The server: the listener of a server group and its
 //! acceptor thread, which hands every accepted socket to the
 //! least-loaded reactor of the group, and the registry that lets the
-//! isolates of one group share a server. A core gives it the TLS its
+//! isolates of one group share a server. The core gives it the TLS its
 //! connections speak, the options of the acceptor's runtime and the
 //! accept itself.
 
@@ -50,7 +50,7 @@ pub const Incoming = struct {
 
 /// What a reactor shares with its server. The acceptor thread hands it
 /// sockets, balances on its counts and pokes its waiter, and the calls
-/// Dart makes from any isolate of the group read its counts. A core's
+/// Dart makes from any isolate of the group read its counts. The core's
 /// Reactor holds one as `shared`.
 pub const Shared = struct {
     /// The reactor's slot in its server, which `Stats.first_attached`
@@ -76,7 +76,7 @@ pub fn adjust(count: *std.atomic.Value(u32), delta: i32) void {
     count.store(count.load(.monotonic) +% @as(u32, @bitCast(delta)), .monotonic);
 }
 
-/// The server of a core, which gives:
+/// The server of the core `Core`, which gives:
 ///
 /// - `Tls`, what the connections of an HTTPS server authenticate with,
 ///   made by `Tls.create(gpa, pem)` and freed by `tls.destroy(gpa)`,
