@@ -2,6 +2,9 @@
 - feat: A WebSocket whose upgrade asks for it with
   `WebSocketUpgrade.compression` is compressed with permessage-deflate
   (RFC 7692). zlib 1.3.1 is built into the library
+- perf: A WebSocket handler gets the messages of one read back to back,
+  in one microtask. A microtask it schedules for one of them runs after
+  the last
 
 ## 2.0.1
 - fix: The request body takes its type from `relic_core`, and a request
