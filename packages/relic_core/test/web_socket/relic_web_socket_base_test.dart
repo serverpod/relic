@@ -8,6 +8,8 @@ import 'package:web_socket/web_socket.dart';
 /// A socket whose transport is the test, which reports what an adapter
 /// would. The frames the socket sends go nowhere.
 final class _Socket extends RelicWebSocketBase {
+  _Socket({super.batchEvents});
+
   @override
   void sendFrame(WebSocketOpcode opcode, Uint8List payload) {}
 
@@ -32,6 +34,61 @@ List<Object> _heard(_Socket socket) {
 
 void main() {
   _eventTests('a socket', _Socket.new);
+  _eventTests('a batching socket', () => _Socket(batchEvents: true));
+
+  test(
+    'Given a socket whose handler schedules a microtask as it gets the first of three messages, '
+    'when the transport reports the three in one go, '
+    'then the microtask runs before the second message.',
+    () async {
+      final socket = _Socket();
+      final heard = <Object>[];
+      socket.events.listen((event) {
+        if (heard.isEmpty) scheduleMicrotask(() => heard.add('microtask'));
+        heard.add(event);
+      });
+
+      socket
+        ..receive(TextDataReceived('a'))
+        ..receive(TextDataReceived('b'))
+        ..receive(TextDataReceived('c'));
+      await pumpEventQueue();
+
+      expect(heard, [
+        TextDataReceived('a'),
+        'microtask',
+        TextDataReceived('b'),
+        TextDataReceived('c'),
+      ]);
+    },
+  );
+
+  test(
+    'Given a batching socket whose handler schedules a microtask as it gets the first of three messages, '
+    'when the transport reports the three in one go, '
+    'then the microtask runs after the third message.',
+    () async {
+      final socket = _Socket(batchEvents: true);
+      final heard = <Object>[];
+      socket.events.listen((event) {
+        if (heard.isEmpty) scheduleMicrotask(() => heard.add('microtask'));
+        heard.add(event);
+      });
+
+      socket
+        ..receive(TextDataReceived('a'))
+        ..receive(TextDataReceived('b'))
+        ..receive(TextDataReceived('c'));
+      await pumpEventQueue();
+
+      expect(heard, [
+        TextDataReceived('a'),
+        TextDataReceived('b'),
+        TextDataReceived('c'),
+        'microtask',
+      ]);
+    },
+  );
 }
 
 /// The order in which a handler hears what a socket's transport reports,
