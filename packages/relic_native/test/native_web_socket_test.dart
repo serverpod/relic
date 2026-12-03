@@ -326,6 +326,26 @@ void main() {
     expect(await client.next(), isNull);
   });
 
+  test(
+    'Given an upgrade whose handler sends two messages as it gets the socket, '
+    'when a client connects, '
+    'then it gets both messages in order after the 101.',
+    () async {
+      server = await serveNative(
+        (_) => WebSocketUpgrade((socket) {
+          socket.sendText('one');
+          socket.sendText('two');
+        }),
+      );
+
+      final client = await _Client.connect(server.port);
+
+      expect(utf8.decode((await client.next())!.payload), 'one');
+      expect(utf8.decode((await client.next())!.payload), 'two');
+      client.destroy();
+    },
+  );
+
   test('Given an upgraded connection whose handler echoes every message, '
       'when the client sends 200 messages, '
       'then it gets every echo in order', () async {

@@ -107,6 +107,21 @@ fn tickForResponse(r: *Reactor, client: TestClient, expected: []const u8) !void 
     try std.testing.expectEqualStrings(expected, got[0..total]);
 }
 
+/// Ticks until the client has read as many bytes as `expected` has, for
+/// up to three seconds, and compares them.
+fn tickForBytes(r: *Reactor, client: TestClient, expected: []const u8) !void {
+    var out: [4]*ExchangeView = undefined;
+    const got = try std.testing.allocator.alloc(u8, expected.len);
+    defer std.testing.allocator.free(got);
+    var total: usize = 0;
+    const until = deadlineIn(3000);
+    while (total < expected.len and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        total += try client.readSome(got[total..]);
+    }
+    try std.testing.expectEqualSlices(u8, expected, got[0..total]);
+}
+
 /// Ticks until the reactor has no connection left, for up to three
 /// seconds.
 fn tickUntilNoConnections(r: *Reactor) !void {
@@ -1490,6 +1505,37 @@ test "state_machine: a WebSocket sends the frames Dart hands over between two ti
     try sendFromDart(ws.v, 2, "two");
     try tickForResponse(r, ws.client, [_]u8{ 0x81, 3 } ++ "one" ++ [_]u8{ 0x82, 0 } ++
         [_]u8{ 0x81, 126, 0, 200 } ++ long ++ [_]u8{ 0x82, 3 } ++ "two");
+
+    var into: [16]u8 = undefined;
+    ws.client.close();
+    try std.testing.expectEqual(5, (try tickForMessage(r, ws.v, &into)).kind);
+    try tickForLastEvent(r, ws.v);
+    try tickUntilNoConnections(r);
+}
+
+test "state_machine: a WebSocket sends a burst of 402 small frames from Dart, a 5000 byte one among them, whole and in order" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    const gpa = std.testing.allocator;
+    var expected: std.ArrayListUnmanaged(u8) = .empty;
+    defer expected.deinit(gpa);
+    const big: [5000]u8 = @splat('b');
+    for (0..402) |i| {
+        if (i == 400) {
+            try sendFromDart(ws.v, 2, &big);
+            try expected.appendSlice(gpa, &.{ 0x82, 126, 5000 >> 8, 5000 & 0xff });
+            try expected.appendSlice(gpa, &big);
+        }
+        var text: [9]u8 = undefined;
+        _ = try std.fmt.bufPrint(&text, "frame {d:0>3}", .{i});
+        try sendFromDart(ws.v, 1, &text);
+        try expected.appendSlice(gpa, &.{ 0x81, text.len });
+        try expected.appendSlice(gpa, &text);
+    }
+    try tickForBytes(r, ws.client, expected.items);
 
     var into: [16]u8 = undefined;
     ws.client.close();
