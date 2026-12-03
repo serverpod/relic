@@ -15,12 +15,33 @@ import 'web_socket_frame.dart';
 /// A transport provides [sendFrame] and reports what it received through
 /// [addEvent], [pongReceived], [closeEvents] and [completeDone].
 abstract base class RelicWebSocketBase implements RelicWebSocket {
-  final _events = StreamController<WebSocketEvent>();
+  final StreamController<WebSocketEvent> _events;
+
+  /// What waits for [_deliverBatch], in order: events, [_BatchedError]s and
+  /// an [_EndOfEvents]. Null on a socket that does not batch its events.
+  final List<Object>? _batch;
+  var _eventsEnded = false;
   final _done = Completer<void>();
   Timer? _pingTimer;
   Duration? _pingInterval;
   var _closeSent = false;
   var _pongPending = false;
+
+  /// Creates a socket whose handler gets each event in a microtask of its
+  /// own, or a batch of them in one with [batchEvents].
+  ///
+  /// With [batchEvents], everything the transport reports before the next
+  /// microtask reaches the handler back to back in that microtask. A
+  /// microtask the handler schedules for one of those events then runs
+  /// after the last of them. A transport that reports the messages of one
+  /// read in one go saves the handler a microtask a message this way.
+  ///
+  /// Either way the handler runs after the transport's report returned,
+  /// events keep their order, and the handler gets everything the
+  /// transport reported before it closed the socket.
+  RelicWebSocketBase({bool batchEvents = false})
+    : _events = StreamController(sync: batchEvents),
+      _batch = batchEvents ? [] : null;
 
   @override
   Future<void> get done => _done.future;
@@ -29,7 +50,7 @@ abstract base class RelicWebSocketBase implements RelicWebSocket {
   Stream<WebSocketEvent> get events => _events.stream;
 
   @override
-  bool get isClosed => _events.isClosed;
+  bool get isClosed => _eventsEnded;
 
   @override
   String get protocol => '';
@@ -159,13 +180,25 @@ abstract base class RelicWebSocketBase implements RelicWebSocket {
   /// Hands the handler an event, unless its events ended.
   @protected
   void addEvent(WebSocketEvent event) {
-    if (!_events.isClosed) _events.add(event);
+    if (_eventsEnded) return;
+    final batch = _batch;
+    if (batch == null) {
+      _events.add(event);
+    } else {
+      _addToBatch(batch, event);
+    }
   }
 
   /// Hands the handler an error, unless its events ended.
   @protected
   void addError(Object error, [StackTrace? stackTrace]) {
-    if (!_events.isClosed) _events.addError(error, stackTrace);
+    if (_eventsEnded) return;
+    final batch = _batch;
+    if (batch == null) {
+      _events.addError(error, stackTrace);
+    } else {
+      _addToBatch(batch, _BatchedError(error, stackTrace));
+    }
   }
 
   /// Ends the handler's events, after [close] when it should hear how the
@@ -174,9 +207,39 @@ abstract base class RelicWebSocketBase implements RelicWebSocket {
   /// Does nothing on events that already ended.
   @protected
   void closeEvents([CloseReceived? close]) {
-    if (_events.isClosed) return;
-    if (close != null) _events.add(close);
-    unawaited(_events.close());
+    if (_eventsEnded) return;
+    if (close != null) addEvent(close);
+    _eventsEnded = true;
+    final batch = _batch;
+    if (batch == null) {
+      unawaited(_events.close());
+    } else {
+      _addToBatch(batch, const _EndOfEvents());
+    }
+  }
+
+  /// Puts [entry] behind what waits in [batch], and schedules the delivery
+  /// when it is the first to wait.
+  void _addToBatch(List<Object> batch, Object entry) {
+    if (batch.isEmpty) scheduleMicrotask(_deliverBatch);
+    batch.add(entry);
+  }
+
+  void _deliverBatch() {
+    final batch = _batch!;
+    // A handler that closes the socket adds the end of its events to the
+    // batch, which this loop then reaches.
+    for (var i = 0; i < batch.length; i++) {
+      switch (batch[i]) {
+        case final WebSocketEvent event:
+          _events.add(event);
+        case _BatchedError(:final error, :final stackTrace):
+          _events.addError(error, stackTrace);
+        case _EndOfEvents():
+          unawaited(_events.close());
+      }
+    }
+    batch.clear();
   }
 
   /// Completes [done] and stops the ping timer, once the connection is over.
@@ -186,4 +249,17 @@ abstract base class RelicWebSocketBase implements RelicWebSocket {
     _pingTimer = null;
     if (!_done.isCompleted) _done.complete();
   }
+}
+
+/// An error on its way to the handler in a batch.
+final class _BatchedError {
+  final Object error;
+  final StackTrace? stackTrace;
+
+  const _BatchedError(this.error, this.stackTrace);
+}
+
+/// Where the events end in a batch.
+final class _EndOfEvents {
+  const _EndOfEvents();
 }
