@@ -474,9 +474,7 @@ test "ws: an idle WebSocket holds no task, and a send's writer ends" {
     try testStacksBackTo(r, parked - 1);
 
     const text = "hi";
-    const text_buf = relic_alloc(text.len).?;
-    @memcpy(text_buf[0..text.len], text);
-    try std.testing.expect(relic_ws_send(v, text_buf, text.len, 1));
+    try std.testing.expect(relic_ws_send(v, text, text.len, 1));
     var frame: [4]u8 = undefined;
     try std.testing.expectEqualSlices(u8, &.{ 0x81, 0x02, 'h', 'i' }, try testReceive(r, client, &frame));
     try testStacksBackTo(r, parked - 1);
@@ -555,9 +553,7 @@ test "ws: a frame Dart sends goes out in the next tick" {
     while (rounds < 10) : (rounds += 1) _ = relic_reactor_tick(r, 0, &out, out.len);
 
     const text = "hi";
-    const text_buf = relic_alloc(text.len).?;
-    @memcpy(text_buf[0..text.len], text);
-    try std.testing.expect(relic_ws_send(v, text_buf, text.len, 1));
+    try std.testing.expect(relic_ws_send(v, text, text.len, 1));
     _ = relic_reactor_tick(r, 0, &out, out.len);
     sleepMs(20);
     var frame: [4]u8 = undefined;
@@ -1055,9 +1051,7 @@ test "rest: a WebSocket with nothing to read gives its buffers back, and a send 
     // Dart sends while the connection is parked. The writer takes them,
     // and gives them back once it is done.
     const text = "hi";
-    const text_buf = relic_alloc(text.len).?;
-    @memcpy(text_buf[0..text.len], text);
-    try std.testing.expect(relic_ws_send(v, text_buf, text.len, 1));
+    try std.testing.expect(relic_ws_send(v, text, text.len, 1));
     var frame: [4]u8 = undefined;
     try std.testing.expectEqualSlices(u8, &.{ 0x81, 0x02, 'h', 'i' }, try testReceive(r, client, &frame));
     try std.testing.expectEqual(null, conn.link.?.buffers);
@@ -1298,14 +1292,9 @@ test "ws: a destroy right after an abort still writes the frames and the close D
     // Two frames that overflow the write buffer, then the close a forced
     // server close queues, and its abort.
     const size = 16 << 10;
-    for (0..2) |_| {
-        const buf = relic_alloc(size).?;
-        @memset(buf[0..size], 'x');
-        try std.testing.expect(relic_ws_send(v, buf, size, 2));
-    }
-    const close = relic_alloc(2).?;
-    @memcpy(close[0..2], &[_]u8{ 0x03, 0xE9 });
-    try std.testing.expect(relic_ws_send(v, close, 2, 8));
+    const big: [size]u8 = @splat('x');
+    for (0..2) |_| try std.testing.expect(relic_ws_send(v, &big, size, 2));
+    try std.testing.expect(relic_ws_send(v, &[_]u8{ 0x03, 0xE9 }, 2, 8));
     relic_abort(v);
     relic_reactor_destroy(r);
     destroyed = true;

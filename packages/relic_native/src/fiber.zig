@@ -56,6 +56,7 @@ const Response = @import("exports.zig").Response;
 const Executor = @import("fiber/reactor.zig").Executor;
 const Signals = @import("fiber/conn.zig").Signals;
 const bindThread = @import("fiber/reactor.zig").bindThread;
+const dart_bytes = @import("server.zig").dart_bytes;
 const Incoming = @import("server.zig").Incoming;
 const runtimeOptions = @import("fiber/server.zig").runtimeOptions;
 const endTakenOver = @import("fiber/conn.zig").endTakenOver;
@@ -295,10 +296,18 @@ pub fn wsUpgrade(v: *ExchangeView) void {
     ex.signals.set(ioOf(ex), Signals.done);
 }
 
-pub fn wsSend(v: *ExchangeView, data: ?[*]u8, len: usize, opcode: u8) bool {
+pub fn wsSend(v: *ExchangeView, data: ?[*]const u8, len: usize, opcode: u8) bool {
     const ex: *Exchange = @fieldParentPtr("view", v);
     const chunk = ex.reactor.gpa.create(Chunk) catch return false;
-    chunk.* = .{ .ptr = data, .len = len, .kind = opcode };
+    var copy: ?[*]u8 = null;
+    if (len > 0) {
+        const bytes = dart_bytes.dupe(u8, data.?[0..len]) catch {
+            ex.reactor.gpa.destroy(chunk);
+            return false;
+        };
+        copy = bytes.ptr;
+    }
+    chunk.* = .{ .ptr = copy, .len = len, .kind = opcode };
     if (opcode == @backingInt(WsOpcode.close)) ex.ws_close_sent = true;
     ex.out.push(&chunk.node);
     wantWriter(ex);

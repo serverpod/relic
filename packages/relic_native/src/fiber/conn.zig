@@ -59,8 +59,9 @@ const last_write_wait_ms = 1000;
 
 /// One piece of a streamed body, in either direction. The data buffer is
 /// `len` of `dart_bytes`. Dart allocates an outbound one with relic_alloc
-/// and hands it over. The task allocates an inbound one, and Dart frees
-/// it with relic_free.
+/// and hands it over, except a WebSocket frame, whose payload wsSend
+/// copies. The task allocates an inbound one, and Dart frees it with
+/// relic_free.
 pub const Chunk = struct {
     node: Node = .{},
     ptr: ?[*]u8,
