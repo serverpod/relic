@@ -1874,8 +1874,7 @@ pub const Conn = struct {
         } else {
             s.parts = .{ bytes, &.{}, &.{} };
         }
-        if (c.dart_out_tail) |t| t.next = s else c.dart_out_head = s;
-        c.dart_out_tail = s;
+        c.pushDartSeg(s);
         c.reactor.markDirty(c);
         return true;
     }
@@ -1896,10 +1895,16 @@ pub const Conn = struct {
             .ws_opcode = @fromBackingInt(@as(u4, @truncate(opcode))),
         };
         if (s.ws_opcode == .close) c.ws_close_sent = true;
-        if (c.dart_out_tail) |t| t.next = s else c.dart_out_head = s;
-        c.dart_out_tail = s;
+        c.pushDartSeg(s);
         c.reactor.markDirty(c);
         return true;
+    }
+
+    /// Queues `s` behind what Dart handed over since the last tick.
+    fn pushDartSeg(c: *Conn, s: *Seg) void {
+        s.next = null;
+        if (c.dart_out_tail) |t| t.next = s else c.dart_out_head = s;
+        c.dart_out_tail = s;
     }
 
     /// Takes the first of what Dart handed over since the last tick.
