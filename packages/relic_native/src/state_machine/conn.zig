@@ -17,7 +17,9 @@
 //! the same queues: what the peer sends goes to Dart in chunks, at most
 //! `in_credit` ahead, and what Dart writes goes out in order. A WebSocket
 //! reads and unmasks the peer's frames out of the read buffer, assembles
-//! its messages and answers its pings, and frames what Dart sends. Its end
+//! its messages and answers its pings, and frames what Dart sends. A
+//! message that is one whole frame stays in the read buffer for Dart, and
+//! one tick's worth of them reaches Dart with one event. Its end
 //! stops the read, writes what Dart queued, and posts the last event,
 //! after which Dart never looks at the view again.
 //!
@@ -63,6 +65,10 @@ const ws_run_max = 4096;
 
 /// The bytes a run has room for at least, see Conn.runCapacity.
 const ws_run_min = 128;
+
+/// The bytes of the record of a message Dart reads in place, see
+/// Conn.wsInPlace.
+const ws_record_len = 6;
 
 comptime {
     // runCapacity rounds up to a power of two.
@@ -167,6 +173,11 @@ const WebSocket = struct {
     close_queued: bool = false,
     /// This side's close frame is out.
     close_written: bool = false,
+    /// The messages Dart reads in place, see Conn.wsInPlace: where their
+    /// records start in `buffers.read`, and the bytes they span. Nothing
+    /// more is read or received until Dart took them.
+    batch_at: u32 = 0,
+    batch_len: u32 = 0,
 
     /// Whether a frame Dart hands over with `opcode` and `len` bytes of
     /// payload goes out compressed, as a data message at or over the
@@ -1167,12 +1178,33 @@ pub const Conn = struct {
         return chunk;
     }
 
+    /// Takes the messages a WebSocket left in place for Dart, see
+    /// wsInPlace: the bytes of their records, which nothing touches before
+    /// the next tick.
+    pub fn takeBatch(c: *Conn) ?[]u8 {
+        const s = c.web_socket orelse return null;
+        if (s.batch_len == 0) return null;
+        const batch = c.buffers.?.read[s.batch_at..][0..s.batch_len];
+        s.batch_len = 0;
+        // The read goes on behind them.
+        c.reactor.markDirty(c);
+        return batch;
+    }
+
+    /// Whether Dart has yet to take something queued for it.
+    pub fn inboundQueued(c: *const Conn) bool {
+        if (c.in_head != null) return true;
+        const s = c.web_socket orelse return false;
+        return s.batch_len != 0;
+    }
+
     fn freeInbound(c: *Conn) void {
         while (c.popInbound()) |chunk| {
             if (chunk.ptr) |p| dart_bytes.free(p[0..chunk.len]);
             c.reactor.gpa.destroy(chunk);
         }
         c.in_pending = 0;
+        if (c.web_socket) |s| s.batch_len = 0;
         if (c.chunk_buf) |buf| dart_bytes.free(buf);
         c.chunk_buf = null;
         c.chunk_fill = 0;
@@ -1405,7 +1437,7 @@ pub const Conn = struct {
             },
             .draining => {
                 c.dropDartOutput();
-                if (c.aborted or c.in_head == null) c.close();
+                if (c.aborted or !c.inboundQueued()) c.close();
             },
             else => c.dropDartOutput(),
         }
@@ -1465,22 +1497,33 @@ pub const Conn = struct {
     }
 
     /// Reads the frames `buffers.read` holds, while Dart has credit at the
-    /// start of each, and receives more once they are read.
+    /// start of each, and receives more once they are read. A message
+    /// that is one whole frame stays in place for Dart, see wsInPlace.
+    /// What comes behind such messages waits until Dart took them.
     fn wsFeed(c: *Conn, now: i64) void {
         const s = c.web_socket.?;
+        if (s.batch_len != 0) return;
         while (c.stage == .taken and !c.peer_done) {
             const buffers = c.buffers orelse return;
             if (s.frame == null) {
                 if (c.in_pending >= in_credit) return;
                 var rd: std.Io.Reader = .fixed(buffers.read[c.rpos..c.rend]);
-                // The head is not all in.
-                const result = ws.readFrameHead(&rd, s.message_opcode != null, s.max_message, s.terms.enabled) catch
-                    return c.takenRecv(now);
+                const result = ws.readFrameHead(&rd, s.message_opcode != null, s.max_message, s.terms.enabled) catch {
+                    // The head is not all in.
+                    if (s.batch_len == 0) c.takenRecv(now);
+                    return;
+                };
+                const head = switch (result) {
+                    .violation => |v| {
+                        if (s.batch_len == 0) c.wsFail(now, v.code, v.reason);
+                        return;
+                    },
+                    .head => |head| head,
+                };
+                if (c.wsInPlace(s, buffers, head, rd.seek)) continue;
+                if (s.batch_len != 0) return;
                 c.rpos += @intCast(rd.seek);
-                switch (result) {
-                    .violation => |v| return c.wsFail(now, v.code, v.reason),
-                    .head => |head| if (!c.wsFrameStart(now, s, head)) return,
-                }
+                if (!c.wsFrameStart(now, s, head)) return;
             }
             const head = s.frame.?;
             if (s.frame_left > 0) {
@@ -1501,6 +1544,45 @@ pub const Conn = struct {
             s.frame = null;
             c.wsFrameEnd(now, s, head);
         }
+    }
+
+    /// Leaves the message at `rpos` in `buffers.read` for Dart to read
+    /// where it is, when it is one uncompressed frame that is in whole,
+    /// `head_len` bytes of head and the payload. The payload is unmasked
+    /// in place, and a record goes over the head: the `ws.WsKind`, the
+    /// bytes from the record to the payload, and the payload's length as
+    /// four little-endian bytes. The records of one read lie back to
+    /// back, the first posts the event, and Dart takes them all with one
+    /// relic_ws_read. False for any other frame, which is left as it
+    /// came.
+    fn wsInPlace(c: *Conn, s: *WebSocket, buffers: *Buffers, head: ws.FrameHead, head_len: usize) bool {
+        if (head.opcode != .text and head.opcode != .binary) return false;
+        // Dart gets nothing after this side's close.
+        if (!head.fin or head.rsv1 or c.ws_close_sent) return false;
+        const frame = buffers.read[c.rpos..c.rend];
+        if (head.len > frame.len - head_len) return false;
+        const payload = frame[head_len..][0..@intCast(head.len)];
+        ws.unmask(payload, head.mask);
+        if (head.opcode == .text and !std.unicode.utf8ValidateSlice(payload)) {
+            // Masked again for wsMessage, which fails it once Dart took
+            // the messages before it.
+            ws.unmask(payload, head.mask);
+            return false;
+        }
+        // A client's frame carries a mask, so its head has room.
+        std.debug.assert(head_len >= ws_record_len);
+        const kind: ws.WsKind = if (head.opcode == .text) .text else .binary;
+        frame[0] = @backingInt(kind);
+        frame[1] = @intCast(head_len);
+        std.mem.writeInt(u32, frame[2..ws_record_len], @intCast(payload.len), .little);
+        if (s.batch_len == 0) {
+            s.batch_at = c.rpos;
+            c.reactor.postEvent(c);
+        }
+        const size: u32 = @intCast(head_len + payload.len);
+        s.batch_len += size;
+        c.rpos += size;
+        return true;
     }
 
     /// Takes in the head of a frame, with room in the message for its
@@ -1812,7 +1894,7 @@ pub const Conn = struct {
     /// among it, unless it let go already or no tick comes.
     fn endWritten(c: *Conn, now: i64) void {
         c.rx_at = 0;
-        if (c.takeover == .web_socket and !c.aborted and !c.reactor.destroying and c.in_head != null) {
+        if (c.takeover == .web_socket and !c.aborted and !c.reactor.destroying and c.inboundQueued()) {
             c.stage = .draining;
             c.rx = .drain;
             c.rx_at = now + ws_drain_wait_ms;

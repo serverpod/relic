@@ -351,16 +351,27 @@ pub fn Abi(comptime Core: type) type {
             return Core.wsSend(v, data, len, opcode);
         }
 
-        /// Takes the next message from the peer. Returns 0 when none is
-        /// queued. `kind` is a `WsKind`, and `data` is freed with
-        /// relic_free, or null for an empty payload.
+        /// Takes what the peer sent. Returns 1 for the next message:
+        /// `kind` is a `WsKind`, and `data` is freed with relic_free, or
+        /// null for an empty payload. Returns 2 for the messages a read
+        /// left in place, which come after every message of the other
+        /// kind: `data` and `len` are their records back to back, each
+        /// the `WsKind`, the bytes from the record to the payload, and the
+        /// payload's length as four little-endian bytes. They are valid
+        /// until the next tick and are not freed. Returns 0 when nothing
+        /// is queued.
         pub fn relic_ws_read(v: *ExchangeView, data: *?[*]u8, len: *usize, kind: *u8) callconv(.c) u8 {
-            const chunk = Core.takeInbound(v) orelse return 0;
-            data.* = chunk.ptr;
-            len.* = chunk.len;
-            kind.* = chunk.kind;
-            Core.inboundTaken(v, chunk);
-            return 1;
+            if (Core.takeInbound(v)) |chunk| {
+                data.* = chunk.ptr;
+                len.* = chunk.len;
+                kind.* = chunk.kind;
+                Core.inboundTaken(v, chunk);
+                return 1;
+            }
+            const batch = Core.takeBatch(v) orelse return 0;
+            data.* = batch.ptr;
+            len.* = batch.len;
+            return 2;
         }
 
         /// `len` bytes for Dart to fill and hand over, or to free with

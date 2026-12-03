@@ -1404,6 +1404,7 @@ fn openWebSocket(r: *Reactor, srv: *Server, deflate: bool) !struct { client: Tes
     const v = try tickForExchange(r);
     upgradeTo(v, deflate);
     try tickForResponse(r, client, switching_head);
+    inbox = .{};
     return .{ .client = client, .v = v };
 }
 
@@ -1447,21 +1448,46 @@ fn sendFrame(client: TestClient, opcode: u8, payload: []const u8, fin: bool) !vo
     try client.writeAll(clientFrame(&buf, opcode, payload, fin));
 }
 
+/// The records relic_ws_read left in place that tickForMessage has yet
+/// to give out. A copy, since a tick may reuse the bytes they were in.
+const Inbox = struct {
+    bytes: [@import("../http.zig").max_head]u8 = undefined,
+    at: usize = 0,
+    len: usize = 0,
+};
+var inbox: Inbox = .{};
+
 /// Ticks until relic_ws_read gives a message, for up to three seconds,
 /// and copies it into `into`.
 fn tickForMessage(r: *Reactor, v: *ExchangeView, into: []u8) !struct { kind: u8, bytes: []u8 } {
     var out: [4]*ExchangeView = undefined;
     const until = deadlineIn(3000);
     while (nowMs() < until) {
+        if (inbox.at < inbox.len) {
+            const record = inbox.bytes[inbox.at..inbox.len];
+            const len = std.mem.readInt(u32, record[2..6], .little);
+            @memcpy(into[0..len], record[record[1]..][0..len]);
+            inbox.at += record[1] + len;
+            return .{ .kind = record[0], .bytes = into[0..len] };
+        }
         var data: ?[*]u8 = null;
         var len: usize = 0;
         var kind: u8 = 0;
-        if (m.api.relic_ws_read(v, &data, &len, &kind) == 1) {
-            if (data) |p| {
-                defer m.api.relic_free(p, len);
-                @memcpy(into[0..len], p[0..len]);
-            }
-            return .{ .kind = kind, .bytes = into[0..len] };
+        switch (m.api.relic_ws_read(v, &data, &len, &kind)) {
+            1 => {
+                if (data) |p| {
+                    defer m.api.relic_free(p, len);
+                    @memcpy(into[0..len], p[0..len]);
+                }
+                return .{ .kind = kind, .bytes = into[0..len] };
+            },
+            2 => {
+                @memcpy(inbox.bytes[0..len], data.?[0..len]);
+                inbox.at = 0;
+                inbox.len = len;
+                continue;
+            },
+            else => {},
         }
         _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
         sleepMs(1);
@@ -1596,6 +1622,41 @@ test "state_machine: a WebSocket hands Dart the messages of one write in order, 
     try expectMessage(r, ws.v, 2, &big);
     try expectMessage(r, ws.v, 1, "four");
     try tickForResponse(r, ws.client, &.{ 0x8a, 1, 'p' });
+    m.api.relic_abort(ws.v);
+    try tickForLastEvent(r, ws.v);
+}
+
+test "state_machine: a WebSocket posts one event for the 16 messages of one write, and one relic_ws_read gives them all" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    const ws = try openWebSocket(r, srv, false);
+    defer ws.client.close();
+    var frames: std.ArrayListUnmanaged(u8) = .empty;
+    defer frames.deinit(std.testing.allocator);
+    for (0..16) |i| try appendFrame(&frames, 1, &.{ 'a' + @as(u8, @intCast(i)), '!' }, true);
+    try ws.client.writeAll(frames.items);
+
+    var out: [4]*ExchangeView = undefined;
+    var events: [16]usize = undefined;
+    var posted: u32 = 0;
+    const until = deadlineIn(2000);
+    while (posted == 0 and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
+        posted = m.api.relic_reactor_events(r, &events, events.len);
+        sleepMs(1);
+    }
+    try std.testing.expectEqualSlices(usize, &.{@intFromPtr(ws.v)}, events[0..posted]);
+
+    var data: ?[*]u8 = null;
+    var len: usize = 0;
+    var kind: u8 = 0;
+    try std.testing.expectEqual(2, m.api.relic_ws_read(ws.v, &data, &len, &kind));
+    var expected: [16 * 8]u8 = undefined;
+    for (0..16) |i| expected[i * 8 ..][0..8].* = .{ 1, 6, 2, 0, 0, 0, 'a' + @as(u8, @intCast(i)), '!' };
+    try std.testing.expectEqualSlices(u8, &expected, data.?[0..len]);
+    try std.testing.expectEqual(0, m.api.relic_ws_read(ws.v, &data, &len, &kind));
     m.api.relic_abort(ws.v);
     try tickForLastEvent(r, ws.v);
 }
@@ -1824,11 +1885,11 @@ test "state_machine: a destroy takes down a deflating WebSocket with a message D
     try sendFrame(ws.client, 1, "left for Dart", true);
     var out: [4]*ExchangeView = undefined;
     const until = deadlineIn(3000);
-    while (c.in_pending == 0 and nowMs() < until) {
+    while (!c.inboundQueued() and nowMs() < until) {
         _ = m.api.relic_reactor_tick(r, 10_000, &out, out.len);
         sleepMs(1);
     }
-    try std.testing.expectEqual(1, c.in_pending);
+    try std.testing.expect(c.inboundQueued());
 
     // A message that goes out compressed, with RSV1.
     try sendFromDart(ws.v, 1, "tock tock tock tock tock tock tock tock");
