@@ -2,6 +2,7 @@
 library;
 
 import 'dart:ffi';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
@@ -414,13 +415,23 @@ external void wsUpgrade(
   int threshold,
 );
 
-/// Queues a frame for the peer, with [data] as its payload. False when
-/// the node could not be allocated, and [data] is then still Dart's.
+/// Queues a frame for the peer, with a copy of [payload] as its payload.
+///
+/// Returns false when the native side has no memory for the frame.
+///
+/// The compiler adds the variant of [_wsSend] that takes the address of
+/// a typed data to this library. A caller in another library finds none
+/// when this library was compiled before it, as `dart test` does for a
+/// test that imports only this file.
+@pragma('vm:prefer-inline')
+bool wsSend(Pointer<ExchangeView> view, Uint8List payload, int opcode) =>
+    _wsSend(view, payload.address, payload.length, opcode);
+
 @Native<Bool Function(Pointer<ExchangeView>, Pointer<Uint8>, Size, Uint8)>(
   symbol: 'relic_ws_send',
   isLeaf: true,
 )
-external bool wsSend(
+external bool _wsSend(
   Pointer<ExchangeView> view,
   Pointer<Uint8> data,
   int length,

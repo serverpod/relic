@@ -1433,9 +1433,7 @@ fn tickForMessage(r: *Reactor, v: *ExchangeView, into: []u8) !struct { kind: u8,
 
 /// Hands Dart's side of a WebSocket a frame with `payload`.
 fn sendFromDart(v: *ExchangeView, opcode: u8, payload: []const u8) !void {
-    const buf = m.api.relic_alloc(payload.len).?;
-    @memcpy(buf[0..payload.len], payload);
-    try std.testing.expect(m.api.relic_ws_send(v, buf, payload.len, opcode));
+    try std.testing.expect(m.api.relic_ws_send(v, payload.ptr, payload.len, opcode));
 }
 
 test "state_machine: a WebSocket hands Dart the peer's message and frames what Dart sends" {

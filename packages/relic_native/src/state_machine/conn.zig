@@ -1881,12 +1881,17 @@ pub const Conn = struct {
     }
 
     /// A frame Dart hands over for its WebSocket, `opcode` a
-    /// `ws.WsOpcode`. False when it could not be taken, and `data` stays
-    /// Dart's.
-    pub fn dartFrame(c: *Conn, data: ?[*]u8, len: usize, opcode: u8) bool {
+    /// `ws.WsOpcode`, with a copy of the `len` bytes at `data` as its
+    /// payload. False when there is no memory for it.
+    pub fn dartFrame(c: *Conn, data: ?[*]const u8, len: usize, opcode: u8) bool {
         const s = c.reactor.gpa.create(Seg) catch return false;
+        const payload: []const u8 = if (data) |p| p[0..len] else &.{};
+        const owned: ?[]u8 = if (payload.len == 0) null else dart_bytes.dupe(u8, payload) catch {
+            c.reactor.gpa.destroy(s);
+            return false;
+        };
         s.* = .{
-            .owned = if (data) |p| p[0..len] else null,
+            .owned = owned,
             .heap = true,
             .ws_opcode = @fromBackingInt(@as(u4, @truncate(opcode))),
         };

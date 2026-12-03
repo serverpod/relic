@@ -133,6 +133,6 @@ pub fn wsUpgrade(v: *ExchangeView) void {
     c.reactor.markDirty(c);
 }
 
-pub fn wsSend(v: *ExchangeView, data: ?[*]u8, len: usize, opcode: u8) bool {
+pub fn wsSend(v: *ExchangeView, data: ?[*]const u8, len: usize, opcode: u8) bool {
     return connOf(v).dartFrame(data, len, opcode);
 }

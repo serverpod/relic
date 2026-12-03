@@ -344,10 +344,10 @@ pub fn Abi(comptime Core: type) type {
 
         /// Queues a frame for the peer: `opcode` 1 for text, 2 for binary, 9
         /// for a ping, 8 for a close with the code and reason as its payload,
-        /// after which nothing else goes out. Ownership of `data`, `len`
-        /// bytes from relic_alloc, passes to native. Returns false when it
-        /// could not be taken, in which case `data` still belongs to Dart.
-        pub fn relic_ws_send(v: *ExchangeView, data: ?[*]u8, len: usize, opcode: u8) callconv(.c) bool {
+        /// after which nothing else goes out. The payload is a copy of the
+        /// `len` bytes at `data`, which stay Dart's. Returns false when
+        /// there is no memory for the frame.
+        pub fn relic_ws_send(v: *ExchangeView, data: ?[*]const u8, len: usize, opcode: u8) callconv(.c) bool {
             return Core.wsSend(v, data, len, opcode);
         }
 
