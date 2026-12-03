@@ -57,6 +57,18 @@ const lingering_close_ms = 1000;
 /// The byte runs one send takes from the queue at most.
 const max_iov = 16;
 
+/// The bytes one run of small WebSocket frames holds at most, see
+/// Conn.runFrame.
+const ws_run_max = 4096;
+
+/// The bytes a run has room for at least, see Conn.runCapacity.
+const ws_run_min = 128;
+
+comptime {
+    // runCapacity rounds up to a power of two.
+    std.debug.assert(std.math.isPowerOfTwo(ws_run_max) and ws_run_min <= ws_run_max);
+}
+
 /// How long the end of a connection Dart took over waits for what Dart
 /// queued to go out, in milliseconds.
 pub const last_write_wait_ms = 1000;
@@ -99,6 +111,9 @@ pub const Seg = struct {
     /// The opcode of a frame Dart handed over, which is framed as it
     /// moves to what goes out.
     ws_opcode: ws.WsOpcode = .continuation,
+    /// A run of WebSocket frames Dart handed over, framed back to back at
+    /// the front of `owned`, as far as `parts[0]` goes.
+    run: bool = false,
 
     fn isEmpty(s: *const Seg) bool {
         return s.parts[0].len == 0 and s.parts[1].len == 0 and s.parts[2].len == 0;
@@ -152,6 +167,14 @@ const WebSocket = struct {
     close_queued: bool = false,
     /// This side's close frame is out.
     close_written: bool = false,
+
+    /// Whether a frame Dart hands over with `opcode` and `len` bytes of
+    /// payload goes out compressed, as a data message at or over the
+    /// threshold does. An empty one never does, since deflate makes it
+    /// longer.
+    fn compresses(s: *const WebSocket, opcode: ws.WsOpcode, len: usize) bool {
+        return s.deflater != null and !opcode.isControl() and len > 0 and len >= s.terms.threshold;
+    }
 
     fn deinit(s: *WebSocket) void {
         s.message.deinit(dart_bytes);
@@ -1611,8 +1634,8 @@ pub const Conn = struct {
         c.pushMessage(kind, data.ptr, data.len);
     }
 
-    /// Frames the messages Dart handed over and moves them to what goes
-    /// out. Nothing goes after a close frame.
+    /// Moves what Dart handed over to what goes out, a run as it is and
+    /// any other frame framed. Nothing goes after a close frame.
     fn moveWsOutput(c: *Conn, now: i64) void {
         const s = c.web_socket orelse return;
         while (c.popDartSeg()) |seg| {
@@ -1620,7 +1643,7 @@ pub const Conn = struct {
                 c.releaseSeg(seg);
                 continue;
             }
-            frameDartSeg(s, seg) catch {
+            if (!seg.run) frameDartSeg(s, seg) catch {
                 c.releaseSeg(seg);
                 return c.takenWriteFailed(now);
             };
@@ -1629,22 +1652,21 @@ pub const Conn = struct {
     }
 
     /// Frames a message Dart handed over in place. The head goes in
-    /// `small`, and a data message at or over the threshold goes out
-    /// compressed. An empty one never does: deflate makes it longer.
+    /// `small`, and the payload is compressed first when the message
+    /// `compresses`.
     fn frameDartSeg(s: *WebSocket, seg: *Seg) error{ OutOfMemory, ZlibFailed }!void {
         const opcode = seg.ws_opcode;
         var payload: []const u8 = seg.owned orelse &.{};
         var rsv1 = false;
-        if (s.deflater) |*deflater| {
-            if (!opcode.isControl() and payload.len > 0 and payload.len >= s.terms.threshold) {
-                try deflater.compress(dart_bytes, payload, &s.deflated);
-                if (s.terms.server_no_context_takeover) deflater.reset();
-                const compressed = try s.deflated.toOwnedSlice(dart_bytes);
-                dart_bytes.free(seg.owned.?);
-                seg.owned = compressed;
-                payload = compressed;
-                rsv1 = true;
-            }
+        if (s.compresses(opcode, payload.len)) {
+            const deflater = &s.deflater.?;
+            try deflater.compress(dart_bytes, payload, &s.deflated);
+            if (s.terms.server_no_context_takeover) deflater.reset();
+            const compressed = try s.deflated.toOwnedSlice(dart_bytes);
+            dart_bytes.free(seg.owned.?);
+            seg.owned = compressed;
+            payload = compressed;
+            rsv1 = true;
         }
         seg.parts = .{ ws.frameHead(seg.small[0..10], opcode, payload.len, rsv1), payload, &.{} };
         if (opcode == .close) {
@@ -1881,23 +1903,78 @@ pub const Conn = struct {
 
     /// A frame Dart hands over for its WebSocket, `opcode` a
     /// `ws.WsOpcode`, with a copy of the `len` bytes at `data` as its
-    /// payload. False when there is no memory for it.
+    /// payload. A small one is framed into a run, see runFrame. False
+    /// when there is no memory for it.
     pub fn dartFrame(c: *Conn, data: ?[*]const u8, len: usize, opcode: u8) bool {
-        const s = c.reactor.gpa.create(Seg) catch return false;
         const payload: []const u8 = if (data) |p| p[0..len] else &.{};
-        const owned: ?[]u8 = if (payload.len == 0) null else dart_bytes.dupe(u8, payload) catch {
-            c.reactor.gpa.destroy(s);
-            return false;
-        };
-        s.* = .{
-            .owned = owned,
-            .heap = true,
-            .ws_opcode = @fromBackingInt(@as(u4, @truncate(opcode))),
-        };
-        if (s.ws_opcode == .close) c.ws_close_sent = true;
-        c.pushDartSeg(s);
+        const op: ws.WsOpcode = @fromBackingInt(@as(u4, @truncate(opcode)));
+        if (!c.runFrame(op, payload)) {
+            const s = c.reactor.gpa.create(Seg) catch return false;
+            const owned: ?[]u8 = if (payload.len == 0) null else dart_bytes.dupe(u8, payload) catch {
+                c.reactor.gpa.destroy(s);
+                return false;
+            };
+            s.* = .{ .owned = owned, .heap = true, .ws_opcode = op };
+            c.pushDartSeg(s);
+        }
+        if (op == .close) c.ws_close_sent = true;
         c.reactor.markDirty(c);
         return true;
+    }
+
+    /// Frames a small frame Dart hands over behind the frames of the run
+    /// at the tail of what it handed over since the last tick, see
+    /// runRoom. False when the frame goes on its own: its WebSocket is
+    /// not made yet, it is a close frame or a message that goes out
+    /// compressed, it is over ws_run_max bytes framed, or there is no
+    /// memory for the run.
+    fn runFrame(c: *Conn, opcode: ws.WsOpcode, payload: []const u8) bool {
+        const s = c.web_socket orelse return false;
+        if (opcode == .close or s.compresses(opcode, payload.len)) return false;
+        var small: [10]u8 = undefined;
+        const head = ws.frameHead(&small, opcode, payload.len, false);
+        if (payload.len > ws_run_max - head.len) return false;
+        const room = c.runRoom(head.len + payload.len) orelse return false;
+        @memcpy(room[0..head.len], head);
+        @memcpy(room[head.len..], payload);
+        return true;
+    }
+
+    /// Room for `n` more bytes in the run openRun gives, which grows for
+    /// them. Null when there is no memory.
+    fn runRoom(c: *Conn, n: usize) ?[]u8 {
+        std.debug.assert(n <= ws_run_max);
+        const seg = c.openRun(n) orelse return null;
+        const filled = seg.parts[0].len;
+        var buf = seg.owned.?;
+        if (filled + n > buf.len) {
+            buf = dart_bytes.realloc(buf, runCapacity(filled + n)) catch return null;
+            seg.owned = buf;
+        }
+        seg.parts[0] = buf[0 .. filled + n];
+        return buf[filled..][0..n];
+    }
+
+    /// The run at the tail of what Dart handed over since the last tick,
+    /// while `n` more bytes keep it within ws_run_max. Else a new, empty
+    /// run there, made for the `n` bytes. Null when there is no memory.
+    fn openRun(c: *Conn, n: usize) ?*Seg {
+        if (c.dart_out_tail) |seg| {
+            if (seg.run and n <= ws_run_max - seg.parts[0].len) return seg;
+        }
+        const seg = c.reactor.gpa.create(Seg) catch return null;
+        const buf = dart_bytes.alloc(u8, runCapacity(n)) catch {
+            c.reactor.gpa.destroy(seg);
+            return null;
+        };
+        seg.* = .{ .parts = .{ buf[0..0], &.{}, &.{} }, .owned = buf, .heap = true, .run = true };
+        c.pushDartSeg(seg);
+        return seg;
+    }
+
+    /// The bytes a run that holds `need` is made with, or grows to.
+    fn runCapacity(need: usize) usize {
+        return @max(ws_run_min, std.math.ceilPowerOfTwoAssert(usize, need));
     }
 
     /// Queues `s` behind what Dart handed over since the last tick.
