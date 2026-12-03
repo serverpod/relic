@@ -1401,9 +1401,7 @@ pub const Conn = struct {
     /// and once Dart closed its sink, the end of the connection behind
     /// them.
     fn moveRawOutput(c: *Conn, now: i64) void {
-        while (c.dart_out_head) |s| {
-            c.dart_out_head = s.next;
-            if (c.dart_out_head == null) c.dart_out_tail = null;
+        while (c.popDartSeg()) |s| {
             if (c.view.write_failed != 0 or c.raw_end_queued) {
                 c.releaseSeg(s);
             } else {
@@ -1617,9 +1615,7 @@ pub const Conn = struct {
     /// out. Nothing goes after a close frame.
     fn moveWsOutput(c: *Conn, now: i64) void {
         const s = c.web_socket orelse return;
-        while (c.dart_out_head) |seg| {
-            c.dart_out_head = seg.next;
-            if (c.dart_out_head == null) c.dart_out_tail = null;
+        while (c.popDartSeg()) |seg| {
             if (s.close_queued or c.view.write_failed != 0) {
                 c.releaseSeg(seg);
                 continue;
@@ -1847,9 +1843,7 @@ pub const Conn = struct {
     /// Moves the chunks Dart handed over to what goes out, and the end of
     /// the response once Dart finished it.
     fn moveDartOutput(c: *Conn) void {
-        while (c.dart_out_head) |s| {
-            c.dart_out_head = s.next;
-            if (c.dart_out_head == null) c.dart_out_tail = null;
+        while (c.popDartSeg()) |s| {
             if (c.out_failed) {
                 c.releaseSeg(s);
             } else {
@@ -1903,12 +1897,16 @@ pub const Conn = struct {
         return true;
     }
 
+    /// Takes the first of what Dart handed over since the last tick.
+    fn popDartSeg(c: *Conn) ?*Seg {
+        const s = c.dart_out_head orelse return null;
+        c.dart_out_head = s.next;
+        if (c.dart_out_head == null) c.dart_out_tail = null;
+        return s;
+    }
+
     fn dropDartOutput(c: *Conn) void {
-        while (c.dart_out_head) |s| {
-            c.dart_out_head = s.next;
-            c.releaseSeg(s);
-        }
-        c.dart_out_tail = null;
+        while (c.popDartSeg()) |s| c.releaseSeg(s);
     }
 
     /// Reads the socket while Dart holds the view. EOF tells Dart the
