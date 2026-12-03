@@ -34,7 +34,8 @@ enum _WsKind {
 /// The connection's task reads and unmasks the peer's frames, assembles
 /// its messages, checks text and close frames, answers pings, and ends the
 /// connection on a violation with the close code it calls for. Dart sends
-/// and receives whole messages.
+/// and receives whole messages. What one tick of the native side brought
+/// reaches the handler back to back, in one microtask.
 ///
 /// Whoever closes first sends a close frame, the native side waits up to
 /// two seconds for the other side's, and the connection ends. Pings go out
@@ -47,7 +48,7 @@ final class NativeWebSocket extends RelicWebSocketBase {
   /// the next is due means the peer never answered.
   int? _pongsAtPing;
 
-  NativeWebSocket._(this._exchange);
+  NativeWebSocket._(this._exchange) : super(batchEvents: true);
 
   @override
   void sendFrame(WebSocketOpcode opcode, Uint8List payload) =>

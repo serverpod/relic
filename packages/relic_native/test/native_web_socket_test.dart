@@ -341,6 +341,40 @@ void main() {
     client.destroy();
   });
 
+  test(
+    'Given a handler that schedules a microtask as it gets the first of three messages, '
+    'when the client sends the three in one write, '
+    'then the microtask runs after the third message.',
+    () async {
+      await serve();
+      final client = await _Client.connect(server.port);
+      final socket = await upgraded.future;
+      final heard = <Object>[];
+      final gotLast = Completer<void>();
+      socket.events.listen((event) {
+        if (heard.isEmpty) scheduleMicrotask(() => heard.add('microtask'));
+        heard.add(event);
+        if (event == TextDataReceived('c')) gotLast.complete();
+      });
+
+      // The texts 'a', 'b' and 'c', each masked with zeros.
+      client.write([
+        ...[0x81, 0x81, 0, 0, 0, 0, 0x61],
+        ...[0x81, 0x81, 0, 0, 0, 0, 0x62],
+        ...[0x81, 0x81, 0, 0, 0, 0, 0x63],
+      ]);
+      await gotLast.future;
+
+      expect(heard, [
+        TextDataReceived('a'),
+        TextDataReceived('b'),
+        TextDataReceived('c'),
+        'microtask',
+      ]);
+      client.destroy();
+    },
+  );
+
   test('Given a binary message the handler holds on to, '
       'when the client sends another of the same length, '
       'then the first still has the bytes it came with.', () async {
@@ -855,6 +889,9 @@ final class _Client {
     }
     _socket.add(frame.takeBytes());
   }
+
+  /// Sends [bytes] as they are, in one write.
+  void write(List<int> bytes) => _socket.add(bytes);
 
   void destroy() => _socket.destroy();
 }
