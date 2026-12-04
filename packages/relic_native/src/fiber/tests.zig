@@ -46,8 +46,10 @@ const relic_reactor_tick = @import("../fiber.zig").api.relic_reactor_tick;
 const relic_reactor_tick_us = @import("../fiber.zig").api.relic_reactor_tick_us;
 const relic_reactor_wait = @import("../fiber.zig").api.relic_reactor_wait;
 const relic_respond = @import("../fiber.zig").api.relic_respond;
+const relic_respond_stream = @import("../fiber.zig").api.relic_respond_stream;
 const relic_server_bind = @import("../fiber.zig").api.relic_server_bind;
 const relic_server_port = @import("../fiber.zig").api.relic_server_port;
+const relic_watch = @import("../fiber.zig").api.relic_watch;
 const relic_write_chunk = @import("../fiber.zig").api.relic_write_chunk;
 const relic_ws_read = @import("../fiber.zig").api.relic_ws_read;
 const relic_ws_send = @import("../fiber.zig").api.relic_ws_send;
@@ -1317,6 +1319,97 @@ fn testReceiveAfterDestroy(client: TestClient, buf: []u8) ![]u8 {
         sleepMs(5);
     }
     return buf[0..total];
+}
+
+/// Asks to hear of the peer going away, as Dart does for `cancelled`, and
+/// ticks until the watcher has issued its read.
+fn testWatch(r: *Reactor, v: *ExchangeView) void {
+    relic_watch(v);
+    var out: [4]*ExchangeView = undefined;
+    for (0..5) |_| {
+        _ = relic_reactor_tick(r, 0, &out, out.len);
+        sleepMs(5);
+    }
+}
+
+/// Ticks until `flag`, a field of an exchange's view, is set.
+fn testSet(r: *Reactor, flag: *const u8) !void {
+    var out: [4]*ExchangeView = undefined;
+    var rounds: usize = 0;
+    while (flag.* == 0 and rounds < 400) : (rounds += 1) {
+        _ = relic_reactor_tick(r, 0, &out, out.len);
+        sleepMs(5);
+    }
+    try std.testing.expect(flag.* != 0);
+}
+
+const test_stream_head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+
+/// Answers with test_stream_head ahead of a body that streams in chunks,
+/// as Dart does.
+fn testRespondStream(v: *ExchangeView) void {
+    const buf = relic_alloc(test_stream_head.len).?;
+    @memcpy(buf[0..test_stream_head.len], test_stream_head);
+    relic_respond_stream(v, buf, test_stream_head.len, test_stream_head.len, false, true);
+}
+
+test "watch: a watched request whose client resets the connection hears of it through peer_gone" {
+    // zio logs the send to a reset connection as an error on Windows, and
+    // an error in the log fails a test.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const srv = testBind(null) orelse return error.BindFailed;
+    const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(relic_server_port(srv));
+    const v = try testExchange(r, client, "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    testWatch(r, v);
+    client.reset();
+    try testSet(r, &v.peer_gone);
+    testRespondNoContent(v);
+    try testConnectionsEnd(r);
+}
+
+test "watch: a streamed response to a watched request fails when the client resets the connection" {
+    const srv = testBind(null) orelse return error.BindFailed;
+    const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(relic_server_port(srv));
+    const v = try testExchange(r, client, "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    testWatch(r, v);
+    testRespondStream(v);
+    const text = "hi";
+    const buf = relic_alloc(text.len).?;
+    @memcpy(buf[0..text.len], text);
+    try std.testing.expect(relic_write_chunk(v, buf, text.len));
+    var started: [test_stream_head.len + "2\r\nhi\r\n".len]u8 = undefined;
+    try std.testing.expectEqualStrings(test_stream_head ++ "2\r\nhi\r\n", try testReceive(r, client, &started));
+
+    client.reset();
+    try testSet(r, &v.write_failed);
+    try std.testing.expect(v.peer_gone != 0);
+    relic_finish_stream(v, false);
+    try testConnectionsEnd(r);
+}
+
+test "watch: a streamed response Dart starts after the client reset the connection fails at once" {
+    // zio logs the read on a reset connection as an error on Windows, and
+    // an error in the log fails a test.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const srv = testBind(null) orelse return error.BindFailed;
+    const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(relic_server_port(srv));
+    const v = try testExchange(r, client, "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    testWatch(r, v);
+    client.reset();
+    try testSet(r, &v.peer_gone);
+    testRespondStream(v);
+    try testSet(r, &v.write_failed);
+    relic_finish_stream(v, false);
+    try testConnectionsEnd(r);
 }
 
 const test_ca = @import("test_certs").ca;

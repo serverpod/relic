@@ -85,6 +85,9 @@ pub const Exchange = struct {
     resp: Response = .{},
     /// The body follows through relic_write_chunk.
     resp_streamed: bool = false,
+    /// The watcher's read failed, so the peer reset the connection and a
+    /// streamed response fails.
+    peer_reset: bool = false,
     aborted: bool = false,
     /// Dart took the connection as a raw byte channel.
     hijacked: bool = false,
@@ -149,8 +152,8 @@ pub const Signals = struct {
 
     /// Dart answered, aborted or hijacked. Never cleared.
     pub const done: u32 = 1 << 0;
-    /// A handler asks for `cancelled`. The parked task then watches the
-    /// socket for EOF.
+    /// A handler asks for `cancelled`. A watcher then reads the socket
+    /// while the task waits for Dart, see peerWatcher.
     pub const watch: u32 = 1 << 1;
     /// Dart pushed an outbound chunk.
     pub const out_ready: u32 = 1 << 2;
@@ -1130,6 +1133,7 @@ fn serveRequests(c: *Connection) !void {
         }
         stampDate(r, ex, w);
         if (ex.resp_streamed) {
+            if (ex.peer_reset) failStream(ex);
             {
                 // Dart streams the body until it hears of the failure, and
                 // the frame waits for its last chunk.
@@ -1140,7 +1144,7 @@ fn serveRequests(c: *Connection) !void {
                 }
                 if (ex.resp.head) |p| try w.writeAll(p[0..ex.resp.head_len]);
             }
-            const finished = pumpResponseBody(ex, w);
+            const finished = pumpResponseBody(link, ex, w, pump == null);
             if (!finished) return;
         } else if (ex.resp.inline_len != 0) {
             // Dart wrote the whole response into the write buffer, so it
@@ -1312,7 +1316,14 @@ fn writeOutbound(ex: *Exchange, w: *std.Io.Writer, chunk: *const Chunk, chunked:
 /// Writes the outbound chunks Dart hands over until the last one. Returns
 /// true when the message finished and the connection can go on, false
 /// when it must close.
-fn pumpResponseBody(ex: *Exchange, w: *std.Io.Writer) bool {
+///
+/// With `watch`, a watcher reads the socket meanwhile once the handler
+/// asked for `cancelled`, as park's does. Without it a body pump reads
+/// the socket.
+fn pumpResponseBody(link: *Link, ex: *Exchange, w: *std.Io.Writer, watch: bool) bool {
+    const io = ioOf(ex);
+    var watcher: ?std.Io.Future(void) = null;
+    defer if (watcher) |*wt| wt.cancel(io);
     while (true) {
         while (ex.out.pop()) |node| {
             const chunk: *Chunk = @fieldParentPtr("node", node);
@@ -1326,9 +1337,25 @@ fn pumpResponseBody(ex: *Exchange, w: *std.Io.Writer) bool {
             }
             if (writeOutbound(ex, w, chunk, ex.resp.chunked)) postExchangeEvent(ex);
         }
-        _ = ex.signals.waitFor(ioOf(ex), Signals.out_ready) catch return false;
+        var wanted = Signals.out_ready;
+        if (watch and watcher == null) {
+            if (ex.signals.isSet(Signals.watch)) {
+                link.setReadTimeout(.none);
+                watcher = io.concurrent(peerWatcher, .{ link, ex }) catch null;
+            } else {
+                wanted |= Signals.watch;
+            }
+        }
+        _ = ex.signals.waitFor(io, wanted) catch return false;
         ex.signals.clear(Signals.out_ready);
     }
+}
+
+/// Tells Dart that the response it streams failed, once.
+fn failStream(ex: *Exchange) void {
+    if (ex.view.write_failed != 0) return;
+    ex.view.write_failed = 1;
+    postExchangeEvent(ex);
 }
 
 /// A hijacked connection, bytes both ways between the socket and Dart's
@@ -1802,9 +1829,9 @@ fn freeChunks(gpa: std.mem.Allocator, queue: *Fifo) void {
 /// aborted every exchange it still held, so the frame can die then.
 ///
 /// A handler that asks for `cancelled` makes Dart set `watch`. From then
-/// on a watcher task reads the socket, so a peer that hangs up is noticed
-/// and reported while the handler still runs. Nothing is spent on
-/// requests whose handler never asks.
+/// on a watcher task reads the socket, so a peer that hangs up or resets
+/// the connection is noticed and reported while the handler still runs.
+/// Nothing is spent on requests whose handler never asks.
 fn park(link: *Link, ex: *Exchange, pumping: bool) !void {
     if (ex.signals.isSet(Signals.done)) return;
     const io = ioOf(ex);
@@ -1822,14 +1849,19 @@ fn park(link: *Link, ex: *Exchange, pumping: bool) !void {
     _ = try ex.signals.waitFor(io, Signals.done);
 }
 
-/// Reads into the connection's buffer while the task is parked. EOF means
-/// the peer hung up. Data means a pipelined request, which stays buffered
-/// for the next receiveHead. A cancel from the task ends it either way.
+/// Reads into the connection's buffer while the task waits for Dart. EOF
+/// means the peer hung up, and it may still read the response. A failed
+/// read means it reset the connection, which fails a streamed response
+/// as well. Data means a pipelined request, which stays buffered for the
+/// next receiveHead. A cancel from the task ends it either way.
 fn peerWatcher(link: *Link, ex: *Exchange) void {
     link.reader.fillMore() catch |err| {
-        if (err == error.EndOfStream) {
-            ex.view.peer_gone = 1;
-            postExchangeEvent(ex);
+        if (err != error.EndOfStream) {
+            if (link.readCanceled()) return;
+            ex.peer_reset = true;
+            if (ex.resp_streamed) ex.view.write_failed = 1;
         }
+        ex.view.peer_gone = 1;
+        postExchangeEvent(ex);
     };
 }
