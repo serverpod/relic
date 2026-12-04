@@ -380,7 +380,9 @@ void _webSocketTests(AdapterConformance conformance) {
             await expectLater(
               serverSocket.events,
               emitsInOrder([
-                TextDataReceived('running'),
+                // A client slow to answer its first ping is closed before
+                // its message arrives.
+                mayEmit(TextDataReceived('running')),
                 CloseReceived(1001),
                 emitsDone,
               ]),
