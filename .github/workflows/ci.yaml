@@ -218,6 +218,65 @@ jobs:
           files: packages/relic_native/coverage/lcov.info
           flags: relic_native
 
+  # relic_native's Dart suite on each connection core. Run Unit Tests
+  # covers only the core build.zig defaults to. Here the core user-define
+  # in the workspace's pubspec picks the core.
+  native_cores:
+    name: Run relic_native Tests (${{ matrix.os }}, ${{ matrix.core }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        core: [fiber, state_machine]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Setup Dart
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Cache Dart Dependencies
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.PUB_CACHE_PATH }}
+          key: ${{ runner.os }}-pub-cache-stable
+          restore-keys: ${{ runner.os }}-pub-cache-
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Pick The Core
+        shell: bash
+        run: |
+          cat >> pubspec.yaml <<EOF
+
+          hooks:
+            user_defines:
+              relic_native:
+                core: ${{ matrix.core }}
+          EOF
+
+      - name: Install Dependencies
+        run: dart pub get
+
+      # RELIC_NATIVE_CORE has native_core_test.dart check which core the
+      # hook built. The summary line is the proof that the suite ran to
+      # its end, as in Check relic_native Tests Ran.
+      - name: Run Tests
+        working-directory: packages/relic_native
+        shell: bash
+        env:
+          RELIC_NATIVE_CORE: ${{ matrix.core }}
+        run: |
+          dart test --reporter=expanded 2>&1 | tee test.log
+          grep -qE 'All( other)? tests passed' test.log
+
   zig_tests:
     name: Run Zig Tests (${{ matrix.os }}, ${{ matrix.core }})
     runs-on: ${{ matrix.os }}
