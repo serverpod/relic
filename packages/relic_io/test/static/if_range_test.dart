@@ -93,6 +93,24 @@ void main() {
     },
   );
 
+  test('Given an If-Range header that is neither an ETag nor a date, '
+      'when a range request is made, '
+      'then a 200 OK status is returned with the full body.', () async {
+    final headers = Headers.fromMap({
+      'range': ['bytes=0-4'],
+      'if-range': ['not-a-validator'],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.readAsString(), completion(fileContent));
+  });
+
   test(
     'Given an If-Range header with a matching Last-Modified date, '
     'when a range request is made, '

@@ -67,6 +67,10 @@ Hello
 
 The answer is 206, Partial Content, with the first five bytes, and `content-range` says which part of the nine bytes they are.
 
+A `Range` the handler cannot read gets the whole file with a 200, as if the client had not asked for part of it. That covers a `Range` that does not parse, such as `bytes: 0-4` with a colon, and one in a unit other than `bytes`. It also covers a range request whose `If-Range` is neither an entity tag nor a date. An `If-Modified-Since` that is not a date is ignored the same way. An `If-None-Match` that does not parse matches no entity tag, so it also gets the whole file, whatever `If-Modified-Since` says.
+
+A `Range` the handler can read but not serve gets a 416, Range Not Satisfiable. That happens for a range that starts past the end of the file, and for a request with more than 16 ranges.
+
 ## A single file
 
 For one file at a fixed path, such as a logo or `robots.txt`, use `StaticHandler.file`, which needs no tail segment:

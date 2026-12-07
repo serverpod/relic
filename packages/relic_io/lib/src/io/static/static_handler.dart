@@ -53,6 +53,13 @@ Future<FileInfo> getStaticFileInfo(
 /// - Range requests for partial content (multi-range is supported, but ranges are not coalesced)
 /// - Proper MIME type detection (from magic-bytes prefixes, or file extension)
 ///
+/// A Range header that does not parse, or that names a unit other than bytes,
+/// is treated as absent (RFC 9110 14.2). So is an If-Modified-Since header that
+/// is not a date. An If-None-Match header that does not parse matches no ETag,
+/// and If-Modified-Since is ignored beside it (RFC 9110 13.1.3). An If-Range
+/// header that does not parse cannot match, so the whole file is served (RFC
+/// 9110 13.1.5).
+///
 /// When serving a directory:
 /// - If the requested path doesn't correspond to a file, the [defaultHandler] is called.
 /// - If no [defaultHandler] is provided, a 404 Not Found response is returned.
@@ -274,14 +281,18 @@ Future<Response> _serveFile(
   if (conditionalResponse != null) return conditionalResponse;
 
   // Handle range requests
-  final rangeHeader = req.headers.range;
-  if (rangeHeader != null) {
+  final rangeHeader = req.headers.tryGet(Headers.range);
+  if (rangeHeader != null && _isBytesUnit(rangeHeader.unit)) {
     return await _handleRangeRequest(req, fileInfo, headers, rangeHeader);
   }
 
   // Serve full file
   return _serveFullFile(fileInfo, headers);
 }
+
+/// Whether [unit] is the bytes range unit, in any case (RFC 9110 14.1).
+bool _isBytesUnit(String unit) =>
+    unit == 'bytes' || unit.toLowerCase() == 'bytes';
 
 /// Checks if the HTTP method is allowed for file serving.
 bool _isMethodAllowed(Method method) {
@@ -353,7 +364,7 @@ Response? _checkConditionalHeaders(
   Headers headers,
 ) {
   // Handle If-None-Match
-  final ifNoneMatch = req.headers.ifNoneMatch;
+  final ifNoneMatch = req.headers.tryGet(Headers.ifNoneMatch);
   if (ifNoneMatch != null) {
     if (ifNoneMatch.isWildcard) return Response.notModified(headers: headers);
     for (final etag in ifNoneMatch.etags) {
@@ -363,9 +374,12 @@ Response? _checkConditionalHeaders(
     }
     return null;
   }
+  // An If-None-Match that does not parse still rules out If-Modified-Since
+  // (RFC 9110 13.1.3).
+  if (req.headers.contains(HeaderName.ifNoneMatch)) return null;
 
   // Handle If-Modified-Since
-  final ifModifiedSince = req.headers.ifModifiedSince;
+  final ifModifiedSince = req.headers.tryGet(Headers.ifModifiedSince);
   if (ifModifiedSince != null &&
       !ifModifiedSince.isBefore(fileInfo.stat.modified)) {
     return Response.notModified(headers: headers);
@@ -406,7 +420,12 @@ const _maxRanges = 16;
 
 /// Validates If-Range header for range requests.
 bool _isRangeRequestValid(Request req, FileInfo fileInfo) {
-  final ifRange = req.headers.ifRange;
+  final IfRangeHeader? ifRange;
+  try {
+    ifRange = req.headers.ifRange;
+  } on InvalidHeaderException {
+    return false;
+  }
   if (ifRange == null) return true;
 
   // Check ETag match. A weak validator cannot satisfy a range request
