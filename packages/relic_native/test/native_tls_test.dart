@@ -767,14 +767,14 @@ void main() {
 
   test('Given an HTTPS server in a group, '
       'when a bind joins the group without tls, '
-      'then the bind throws a StateError', () async {
+      'then the bind throws a StateError.', () async {
     final group = 'relic_native/$pid/tls_mismatch';
     final secure = await NativeAdapter.bind(
       InternetAddress.loopbackIPv4,
       group: group,
       tls: _tls('localhost'),
     );
-    addTearDown(secure.close);
+    addTearDown(() => secure.close(force: true));
 
     await expectLater(
       NativeAdapter.bind(InternetAddress.loopbackIPv4, group: group),
@@ -796,7 +796,7 @@ void main() {
       InternetAddress.loopbackIPv4,
       group: group,
     );
-    addTearDown(plain.close);
+    addTearDown(() => plain.close(force: true));
 
     await expectLater(
       NativeAdapter.bind(
@@ -816,14 +816,14 @@ void main() {
 
   test('Given an HTTPS server in a group, '
       'when a bind joins the group with other TLS settings, '
-      'then the bind throws a StateError', () async {
+      'then the bind throws a StateError.', () async {
     final group = 'relic_native/$pid/auth_mismatch';
     final secure = await NativeAdapter.bind(
       InternetAddress.loopbackIPv4,
       group: group,
       tls: _tls('localhost'),
     );
-    addTearDown(secure.close);
+    addTearDown(() => secure.close(force: true));
 
     await expectLater(
       NativeAdapter.bind(
