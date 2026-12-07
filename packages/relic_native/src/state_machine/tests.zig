@@ -692,6 +692,16 @@ test "state_machine: a destroy frees a connection whose request Dart has not tak
     destroyed = true;
 }
 
+test "state_machine: a server whose slots are all taken refuses another reactor" {
+    var options = test_options;
+    options.reactor_capacity = 1;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    try std.testing.expectEqual(null, m.api.relic_reactor_create(srv, 1));
+}
+
 /// Ticks and takes the streamed body's chunks until its last one, for up
 /// to three seconds. Returns the bytes and the last chunk's status.
 fn readStreamedBody(r: *Reactor, v: *ExchangeView, into: []u8) !struct { len: usize, status: u8 } {

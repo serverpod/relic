@@ -375,8 +375,10 @@ pub fn create(srv: *Server, port: dart.Dart_Port_DL) !*Reactor {
     r.shared.incoming.init();
     try r.shared.waiter.start(&r.loop, port);
     errdefer r.shared.waiter.stop();
-    r.loop.releaseThread();
 
     try srv.attach(&r.shared);
+    // The errdefers above need the loop on this thread, so the thread
+    // gives it up last.
+    r.loop.releaseThread();
     return r;
 }
