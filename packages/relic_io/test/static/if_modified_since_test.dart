@@ -82,6 +82,29 @@ void main() {
     expect(await response.readAsString(), isEmpty);
   });
 
+  test(
+    'Given a file modified at 03:04:05.450123 and an If-Modified-Since of 03:04:05, '
+    'when a request is made for the file, '
+    'then a 304 Not Modified status is returned with no body.',
+    () async {
+      File(
+        d.path('test_file.txt'),
+      ).setLastModifiedSync(DateTime.utc(2026, 1, 2, 3, 4, 5, 450, 123));
+      final headers = Headers.fromMap({
+        'if-modified-since': ['Fri, 02 Jan 2026 03:04:05 GMT'],
+      });
+
+      final response = await makeRequest(
+        handler,
+        '/test_file.txt',
+        headers: headers,
+      );
+
+      expect(response.statusCode, HttpStatus.notModified);
+      expect(await response.readAsString(), isEmpty);
+    },
+  );
+
   test('Given an If-Modified-Since header that is not a date, '
       'when a request is made for the file, '
       'then a 200 OK status is returned with the full body.', () async {
