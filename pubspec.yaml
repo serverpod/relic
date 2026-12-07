@@ -10,8 +10,8 @@ workspace:
   - packages/relic_headers
   - packages/relic_io
   - packages/relic_native
-  - packages/relic_dst
   # Internal support packages (not published)
+  - packages/relic_dst
   - packages/benchmark
   - packages/examples
   - packages/test_utils
@@ -19,7 +19,7 @@ workspace:
 dev_dependencies:
   # melos allows 0.3.4, which cannot find melos on Dart 3.14.
   cli_launcher: ^0.3.4+1
-  melos: 8.10.1 # Required for Dart 3.9+ support
+  melos: 8.10.2
 
 melos:
   packages:
