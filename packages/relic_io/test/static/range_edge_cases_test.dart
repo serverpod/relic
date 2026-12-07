@@ -141,6 +141,26 @@ void main() {
     expect(response.readAsString(), completion(fileContent));
   });
 
+  test(
+    'Given a Range header with a trailing comma, '
+    'when a request is made for the file, '
+    'then a 206 Partial Content status is returned with the range.',
+    () async {
+      final headers = Headers.fromMap({
+        'range': ['bytes=0-4,'],
+      });
+
+      final response = await makeRequest(
+        handler,
+        '/test_file.txt',
+        headers: headers,
+      );
+
+      expect(response.statusCode, HttpStatus.partialContent);
+      expect(response.readAsString(), completion(fileContent.substring(0, 5)));
+    },
+  );
+
   test('Given a Range header whose first position is too large for an int, '
       'when a request is made for the file, '
       'then a 200 OK status is returned with the full body.', () async {

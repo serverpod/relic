@@ -63,6 +63,9 @@ final class RangeHeader {
       if (end < 0) end = length;
       final s = trimStart(value, start, end);
       final e = trimEnd(value, s, end);
+      start = next;
+      // An empty list element is skipped (RFC 9110 5.6.1).
+      if (s == e) continue;
       final dash = indexOfByte(value, 0x2D, s, e);
       if (dash < 0) throw const FormatException('Invalid range');
       final first = dash == s ? null : _position(value, s, dash);
@@ -71,8 +74,8 @@ final class RangeHeader {
         throw const FormatException('Both start and end cannot be empty');
       }
       ranges.add(Range(start: first, end: last));
-      start = next;
     }
+    if (ranges.isEmpty) throw const FormatException('Invalid range');
     return RangeHeader(unit: unit, ranges: ranges);
   }
 

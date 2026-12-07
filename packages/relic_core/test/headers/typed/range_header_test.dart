@@ -40,6 +40,42 @@ void main() {
       });
     });
 
+    test('Given a trailing comma after a range, '
+        'when parsed, '
+        'then the empty element is skipped.', () {
+      final header = RangeHeader.parse('bytes=0-4,');
+
+      expect(header.ranges.single.start, equals(0));
+      expect(header.ranges.single.end, equals(4));
+    });
+
+    test('Given an empty element between two ranges, '
+        'when parsed, '
+        'then both ranges are kept in order.', () {
+      final header = RangeHeader.parse('bytes=0-1, ,3-4');
+
+      expect(header.ranges, hasLength(2));
+      expect(header.ranges[0].start, equals(0));
+      expect(header.ranges[0].end, equals(1));
+      expect(header.ranges[1].start, equals(3));
+      expect(header.ranges[1].end, equals(4));
+    });
+
+    test('Given only empty elements, '
+        'when parsed, '
+        'then a FormatException is thrown.', () {
+      expect(
+        () => RangeHeader.parse('bytes= , ,'),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            'Invalid range',
+          ),
+        ),
+      );
+    });
+
     test('Given a first position too large for an int, '
         'when parsed, '
         'then a FormatException is thrown.', () {
