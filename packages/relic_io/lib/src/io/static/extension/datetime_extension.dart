@@ -1,8 +1,11 @@
 /// Extensions on [DateTime].
 extension DatetimeExtension on DateTime {
-  /// Returns a new [DateTime] with the milliseconds set to 0.
+  /// This time, truncated to whole seconds.
   DateTime get toSecondResolution {
-    if (millisecond == 0) return this;
-    return subtract(Duration(milliseconds: millisecond));
+    final micros = microsecondsSinceEpoch;
+    return DateTime.fromMicrosecondsSinceEpoch(
+      micros - micros % Duration.microsecondsPerSecond,
+      isUtc: isUtc,
+    );
   }
 }

@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 
 import 'package:relic_core/relic_core.dart';
 import 'cache_busting_config.dart';
+import 'extension/datetime_extension.dart';
 
 /// The default resolver for MIME types based on file extensions.
 final _defaultMimeTypeResolver = MimeTypeResolver();
@@ -381,7 +382,7 @@ Response? _checkConditionalHeaders(
   // Handle If-Modified-Since
   final ifModifiedSince = req.headers.tryGet(Headers.ifModifiedSince);
   if (ifModifiedSince != null &&
-      !ifModifiedSince.isBefore(fileInfo.stat.modified)) {
+      !ifModifiedSince.isBefore(fileInfo.stat.modified.toSecondResolution)) {
     return Response.notModified(headers: headers);
   }
 
@@ -433,10 +434,12 @@ bool _isRangeRequestValid(Request req, FileInfo fileInfo) {
   final etag = ifRange.etag;
   if (etag != null) return !etag.isWeak && etag.value == fileInfo.etag;
 
-  // Check Last-Modified match
+  // Check Last-Modified match. The match is exact (RFC 9110 13.1.5).
   final lastModified = ifRange.lastModified;
   if (lastModified != null) {
-    return !lastModified.isBefore(fileInfo.stat.modified);
+    return lastModified.toSecondResolution.isAtSameMomentAs(
+      fileInfo.stat.modified.toSecondResolution,
+    );
   }
 
   // Unreachable, ifRange parser would throw on first access
