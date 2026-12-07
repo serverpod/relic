@@ -692,6 +692,200 @@ test "state_machine: a destroy frees a connection whose request Dart has not tak
     destroyed = true;
 }
 
+/// The reactor's only connection, once the acceptor has handed it over.
+/// The ticks take no exchange.
+fn onlyConn(r: *Reactor) !*Conn {
+    var out: [1]*ExchangeView = undefined;
+    const until = deadlineIn(2000);
+    while (nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, 0);
+        if (r.conns.items.len == 1) if (r.conns.items[0]) |c| return c;
+        sleepMs(1);
+    }
+    return error.NoConnection;
+}
+
+const AtStage = struct { c: *Conn, stage: Conn.Stage };
+
+fn isAtStage(at: AtStage) bool {
+    return at.c.stage == at.stage;
+}
+
+fn isOutputWritten(c: *Conn) bool {
+    return c.dart_out_head == null and c.out_head == null and !c.send_busy;
+}
+
+/// Sends frames from Dart's side of the WebSocket of `v`, one at a time,
+/// until the send of one stays in flight, for a client that reads
+/// nothing. Windows takes a send whole, of any size, while its socket
+/// holds fewer than two unsent ones.
+fn sendUntilStalled(r: *Reactor, v: *ExchangeView) !void {
+    const c: *Conn = @fieldParentPtr("view", v);
+    const frame = try std.testing.allocator.alloc(u8, 4 << 20);
+    defer std.testing.allocator.free(frame);
+    @memset(frame, 'b');
+    for (0..8) |_| {
+        try sendFromDart(v, 2, frame);
+        tickUntil(r, 200, c, isOutputWritten) catch return;
+    }
+    return error.Timeout;
+}
+
+/// Brings one connection to `stage`, then destroys its reactor as a
+/// forced close does: Dart aborts the exchange it holds, and the destroy
+/// follows with no tick between. The testing allocator fails the test on
+/// what the destroy leaves. The switch has no else, so a stage added to
+/// Conn.Stage does not compile until it has a case here.
+fn destroyAt(stage: Conn.Stage) !void {
+    var options = test_options;
+    // A body over 16 bytes is streamed.
+    options.max_inline_body = 16;
+    const srv = try testBind(options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    var destroyed = false;
+    defer if (!destroyed) m.api.relic_reactor_destroy(r);
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    var connected = true;
+    defer if (connected) client.close();
+    const c = try onlyConn(r);
+
+    const get = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+    // The exchange Dart holds when the destroy comes.
+    var held: ?*ExchangeView = null;
+    switch (stage) {
+        .idle => {},
+        .head => try client.writeAll("GET / HTTP/1.1\r\n"),
+        .body => try client.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 8\r\n\r\nhi"),
+        .pending => {
+            try client.writeAll(get);
+            held = try tickForExchange(r);
+        },
+        .writing => {
+            try client.writeAll(get);
+            held = try tickForExchange(r);
+            respondStream(held.?);
+        },
+        .discarding => {
+            // Two bytes of a streamed body, which Dart answers unread.
+            try client.writeAll("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 64\r\n\r\nhi");
+            respondInline(try tickForExchange(r), no_content);
+        },
+        .lingering => {
+            // An unread chunked body ends the connection after the
+            // response.
+            try client.writeAll("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n");
+            respondInline(try tickForExchange(r), no_content);
+        },
+        .upgrading => {
+            try client.writeAll(upgrade_request ++ "Content-Length: 64\r\n\r\nhi");
+            held = try tickForExchange(r);
+            upgradeTo(held.?, false);
+        },
+        .taken => {
+            try client.writeAll(get);
+            held = try tickForExchange(r);
+            m.api.relic_hijack(held.?);
+        },
+        .ending => {
+            // Dart aborts a WebSocket over output the client does not
+            // read.
+            try client.writeAll(upgrade_request ++ "\r\n");
+            const v = try tickForExchange(r);
+            upgradeTo(v, false);
+            try tickForResponse(r, client, switching_head);
+            try sendUntilStalled(r, v);
+            m.api.relic_abort(v);
+            try tickUntil(r, 2000, AtStage{ .c = c, .stage = .ending }, isAtStage);
+            // For a client that stays, the destroy waits out
+            // last_write_wait_ms.
+            client.reset();
+            connected = false;
+        },
+        .draining => {
+            // A message in two frames that Dart has not taken, then the
+            // peer's close.
+            try client.writeAll(upgrade_request ++ "\r\n");
+            held = try tickForExchange(r);
+            upgradeTo(held.?, false);
+            try tickForResponse(r, client, switching_head);
+            try sendFrame(client, 1, "left ", false);
+            try sendFrame(client, 0, "for Dart", true);
+            try sendFrame(client, 8, &.{ 0x03, 0xe8 }, true);
+        },
+        .closing => {
+            // The close waits for what the idle connection has in flight.
+            r.loop.adoptThread();
+            c.close();
+            r.loop.releaseThread();
+        },
+        .closed => {
+            try client.writeAll(get);
+            held = try tickForExchange(r);
+            m.api.relic_watch(held.?);
+            try tickUntil(r, 2000, c, isWatched);
+            client.reset();
+            connected = false;
+        },
+    }
+    try tickUntil(r, 2000, AtStage{ .c = c, .stage = stage }, isAtStage);
+
+    if (held) |v| m.api.relic_abort(v);
+    m.api.relic_reactor_destroy(r);
+    destroyed = true;
+}
+
+test "state_machine: a destroy frees a connection that waits for a request" {
+    try destroyAt(.idle);
+}
+
+test "state_machine: a destroy frees a connection that is reading a head" {
+    try destroyAt(.head);
+}
+
+test "state_machine: a destroy frees a connection that is reading an inline body" {
+    try destroyAt(.body);
+}
+
+test "state_machine: a destroy frees a connection whose request Dart holds" {
+    try destroyAt(.pending);
+}
+
+test "state_machine: a destroy frees a connection whose response is going out" {
+    try destroyAt(.writing);
+}
+
+test "state_machine: a destroy frees a connection that drops the rest of an unread body" {
+    try destroyAt(.discarding);
+}
+
+test "state_machine: a destroy frees a connection that lingers on its close" {
+    try destroyAt(.lingering);
+}
+
+test "state_machine: a destroy frees a connection that drops an unread body before its 101" {
+    try destroyAt(.upgrading);
+}
+
+test "state_machine: a destroy frees a connection Dart took over" {
+    try destroyAt(.taken);
+}
+
+test "state_machine: a destroy frees a connection Dart took over and ended with output queued" {
+    try destroyAt(.ending);
+}
+
+test "state_machine: a destroy frees a WebSocket that ended with a message Dart has not taken" {
+    try destroyAt(.draining);
+}
+
+test "state_machine: a destroy frees a connection that waits for its close" {
+    try destroyAt(.closing);
+}
+
+test "state_machine: a destroy frees a connection whose socket closed while Dart holds its request" {
+    try destroyAt(.closed);
+}
+
 test "state_machine: a server whose slots are all taken refuses another reactor" {
     var options = test_options;
     options.reactor_capacity = 1;
