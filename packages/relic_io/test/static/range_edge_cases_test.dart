@@ -337,6 +337,26 @@ void main() {
     expect(response.statusCode, HttpStatus.requestedRangeNotSatisfiable);
   });
 
+  test(
+    'Given a Range that starts past the end of the file, '
+    'when a request is made for the file, '
+    'then the 416 response carries a Content-Range with the file size.',
+    () async {
+      final headers = Headers.fromMap({
+        'range': ['bytes=100-200'],
+      });
+
+      final response = await makeRequest(
+        handler,
+        '/test_file.txt',
+        headers: headers,
+      );
+
+      expect(response.statusCode, HttpStatus.requestedRangeNotSatisfiable);
+      expect(response.headers['content-range'], ['bytes */16']);
+    },
+  );
+
   group('Given boundary Range requests', () {
     test(
       'Given a Range request for the last byte, '

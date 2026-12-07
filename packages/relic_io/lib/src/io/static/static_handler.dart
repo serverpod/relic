@@ -403,7 +403,7 @@ Future<Response> _handleRangeRequest(
 
   final ranges = rangeHeader.ranges;
   if (ranges.length > _maxRanges) {
-    return Response(HttpStatus.requestedRangeNotSatisfiable, headers: headers);
+    return _rangeNotSatisfiable(fileInfo, headers);
   }
 
   // A range that selects no bytes is unsatisfiable, and the request is
@@ -413,11 +413,20 @@ Future<Response> _handleRangeRequest(
     for (final range in ranges) _calculateRangeBounds(range, size),
   ]..removeWhere((bounds) => bounds.$1 == bounds.$2);
   return switch (bounds) {
-    [] => Response(HttpStatus.requestedRangeNotSatisfiable, headers: headers),
+    [] => _rangeNotSatisfiable(fileInfo, headers),
     [final only] => _serveSingleRange(fileInfo, headers, only),
     _ => _serveMultipleRanges(fileInfo, headers, bounds),
   };
 }
+
+/// A 416 response whose Content-Range gives the size of the file (RFC 9110
+/// 15.5.17).
+Response _rangeNotSatisfiable(FileInfo fileInfo, Headers headers) => Response(
+  HttpStatus.requestedRangeNotSatisfiable,
+  headers: headers.transform(
+    (mh) => mh.contentRange = ContentRangeHeader(size: fileInfo.stat.size),
+  ),
+);
 
 /// The greatest number of ranges honoured in a single multipart response.
 ///
