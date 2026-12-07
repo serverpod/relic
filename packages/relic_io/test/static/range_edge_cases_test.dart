@@ -274,6 +274,69 @@ void main() {
     });
   });
 
+  test(
+    'Given two ranges where the second starts past the end of the file, '
+    'when a request is made for the file, '
+    'then a 206 Partial Content status is returned with the first range alone.',
+    () async {
+      final headers = Headers.fromMap({
+        'range': ['bytes=0-1,100-200'],
+      });
+
+      final response = await makeRequest(
+        handler,
+        '/test_file.txt',
+        headers: headers,
+      );
+
+      expect(response.statusCode, HttpStatus.partialContent);
+      expect(response.headers.contentRange?.start, 0);
+      expect(response.headers.contentRange?.end, 1);
+      expect(response.readAsString(), completion('01'));
+    },
+  );
+
+  test('Given three ranges where the second starts past the end of the file, '
+      'when a request is made for the file, '
+      'then a multipart body is returned with the other two ranges.', () async {
+    final headers = Headers.fromMap({
+      'range': ['bytes=0-1,100-200,3-4'],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.partialContent);
+    final boundary = response.body.bodyType!.parameter('boundary')!;
+    expect(
+      await response.readAsString(),
+      '\r\n--$boundary\r\nContent-Type: text/plain\r\n'
+      'Content-Range: bytes 0-1/16\r\n\r\n01'
+      '\r\n--$boundary\r\nContent-Type: text/plain\r\n'
+      'Content-Range: bytes 3-4/16\r\n\r\n34'
+      '\r\n--$boundary--\r\n',
+    );
+  });
+
+  test('Given two ranges that both start past the end of the file, '
+      'when a request is made for the file, '
+      'then a 416 Requested Range Not Satisfiable is returned.', () async {
+    final headers = Headers.fromMap({
+      'range': ['bytes=100-200,300-400'],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.requestedRangeNotSatisfiable);
+  });
+
   group('Given boundary Range requests', () {
     test(
       'Given a Range request for the last byte, '
