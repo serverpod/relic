@@ -1625,7 +1625,7 @@ fn pushWsInboundCopy(ex: *Exchange, kind: WsKind, payload: []const u8) void {
 /// connection ends. Short of that, it ends once the queue is empty, and
 /// the next frame starts another.
 fn wsWriter(w: *std.Io.Writer, ex: *Exchange) void {
-    const gpa = std.heap.c_allocator;
+    const gpa = ex.reactor.gpa;
     const terms = ex.resp.ws_terms;
     var deflater: ?Deflater = if (terms.enabled) .{ .strm = undefined } else null;
     if (deflater) |*d| d.init(terms) catch return writeFailed(ex);
