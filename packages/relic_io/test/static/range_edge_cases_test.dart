@@ -22,49 +22,144 @@ void main() {
     ).asHandler;
   });
 
-  group('Given malformed Range headers', () {
-    test('Given a syntactically invalid Range header, '
-        'when a request is made for the file, '
-        'then an InvalidHeaderException is thrown', () async {
-      final headers = Headers.fromMap({
-        'range': ['bytes=invalid'],
-      });
-
-      expect(
-        () async =>
-            await makeRequest(handler, '/test_file.txt', headers: headers),
-        throwsA(isA<InvalidHeaderException>()),
-      );
+  test('Given a Range header with an invalid range-set, '
+      'when a request is made for the file, '
+      'then a 200 OK status is returned with the full body.', () async {
+    final headers = Headers.fromMap({
+      'range': ['bytes=invalid'],
     });
 
-    test('Given a Range header with no "bytes=" prefix, '
-        'when a request is made for the file, '
-        'then an InvalidHeaderException is thrown', () async {
-      final headers = Headers.fromMap({
-        'range': ['0-5'],
-      });
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
 
-      expect(
-        () async =>
-            await makeRequest(handler, '/test_file.txt', headers: headers),
-        throwsA(isA<InvalidHeaderException>()),
-      );
-    });
-
-    test('Given a completely malformed Range header, '
-        'when a request is made for the file, '
-        'then an InvalidHeaderException is thrown', () async {
-      final headers = Headers.fromMap({
-        'range': ['abc123xyz'],
-      });
-
-      expect(
-        () async =>
-            await makeRequest(handler, '/test_file.txt', headers: headers),
-        throwsA(isA<InvalidHeaderException>()),
-      );
-    });
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.readAsString(), completion(fileContent));
   });
+
+  test('Given a Range header with no unit, '
+      'when a request is made for the file, '
+      'then a 200 OK status is returned with the full body.', () async {
+    final headers = Headers.fromMap({
+      'range': ['0-5'],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.readAsString(), completion(fileContent));
+  });
+
+  test('Given a Range header that is not a ranges-specifier, '
+      'when a request is made for the file, '
+      'then a 200 OK status is returned with the full body.', () async {
+    final headers = Headers.fromMap({
+      'range': ['abc123xyz'],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.readAsString(), completion(fileContent));
+  });
+
+  test('Given a Range header with a colon in place of the equals sign, '
+      'when a request is made for the file, '
+      'then a 200 OK status is returned with the full body.', () async {
+    final headers = Headers.fromMap({
+      'range': ['bytes: 0-22'],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.readAsString(), completion(fileContent));
+  });
+
+  test('Given a Range header with no ranges, '
+      'when a request is made for the file, '
+      'then a 200 OK status is returned with the full body.', () async {
+    final headers = Headers.fromMap({
+      'range': ['bytes='],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.readAsString(), completion(fileContent));
+  });
+
+  test('Given a Range header in a unit other than bytes, '
+      'when a request is made for the file, '
+      'then a 200 OK status is returned with the full body.', () async {
+    final headers = Headers.fromMap({
+      'range': ['items=0-5'],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.readAsString(), completion(fileContent));
+  });
+
+  test('Given a non-numeric Range header in a unit other than bytes, '
+      'when a request is made for the file, '
+      'then a 200 OK status is returned with the full body.', () async {
+    final headers = Headers.fromMap({
+      'range': ['items=a-z'],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.readAsString(), completion(fileContent));
+  });
+
+  test(
+    'Given a Range header with the unit in upper case, '
+    'when a request is made for the file, '
+    'then a 206 Partial Content status is returned with the range.',
+    () async {
+      final headers = Headers.fromMap({
+        'range': ['BYTES=0-4'],
+      });
+
+      final response = await makeRequest(
+        handler,
+        '/test_file.txt',
+        headers: headers,
+      );
+
+      expect(response.statusCode, HttpStatus.partialContent);
+      expect(response.readAsString(), completion(fileContent.substring(0, 5)));
+    },
+  );
 
   group('Given potentially problematic Range requests', () {
     test('Given a Range request with start beyond file length, '
@@ -291,17 +386,5 @@ void main() {
         expect(contentRange.size, fileContent.length);
       },
     );
-  });
-
-  group('Given empty Range requests', () {
-    test('Given a Range header with no ranges, '
-        'when a request is made for the file, '
-        'then an InvalidHeaderException is thrown', () async {
-      final headers = Headers.build((mh) => mh['Range'] = ['bytes=']);
-      await expectLater(
-        makeRequest(handler, '/test_file.txt', headers: headers),
-        throwsA(isA<InvalidHeaderException>()),
-      );
-    });
   });
 }

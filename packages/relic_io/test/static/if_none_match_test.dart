@@ -140,4 +140,45 @@ void main() {
     expect(response.body.contentLength, 0);
     expect(await response.readAsString(), isEmpty);
   });
+
+  test('Given an If-None-Match header with an unquoted ETag, '
+      'when a request is made for the file, '
+      'then a 200 OK status is returned with the full body.', () async {
+    final headers = Headers.fromMap({
+      'if-none-match': ['abc'],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.readAsString(), completion(fileContent));
+  });
+
+  test(
+    'Given an unquoted If-None-Match and an If-Modified-Since equal to Last-Modified, '
+    'when a request is made for the file, '
+    'then a 200 OK status is returned with the full body.',
+    () async {
+      File(
+        d.path('test_file.txt'),
+      ).setLastModifiedSync(DateTime.utc(2026, 1, 2, 3, 4, 5));
+      final headers = Headers.fromMap({
+        'if-none-match': ['abc'],
+        'if-modified-since': ['Fri, 02 Jan 2026 03:04:05 GMT'],
+      });
+
+      final response = await makeRequest(
+        handler,
+        '/test_file.txt',
+        headers: headers,
+      );
+
+      expect(response.statusCode, HttpStatus.ok);
+      expect(response.readAsString(), completion(fileContent));
+    },
+  );
 }
