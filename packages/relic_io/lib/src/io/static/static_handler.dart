@@ -405,10 +405,17 @@ Future<Response> _handleRangeRequest(
   if (ranges.length > _maxRanges) {
     return Response(HttpStatus.requestedRangeNotSatisfiable, headers: headers);
   }
-  return switch (ranges.length) {
-    0 => _serveFullFile(fileInfo, headers),
-    1 => _serveSingleRange(fileInfo, headers, ranges.first),
-    _ => _serveMultipleRanges(fileInfo, headers, ranges),
+
+  // A range that selects no bytes is unsatisfiable, and the request is
+  // satisfiable when any of its ranges is (RFC 9110 14.1.1).
+  final size = fileInfo.stat.size;
+  final bounds = [
+    for (final range in ranges) _calculateRangeBounds(range, size),
+  ]..removeWhere((bounds) => bounds.$1 == bounds.$2);
+  return switch (bounds) {
+    [] => Response(HttpStatus.requestedRangeNotSatisfiable, headers: headers),
+    [final only] => _serveSingleRange(fileInfo, headers, only),
+    _ => _serveMultipleRanges(fileInfo, headers, bounds),
   };
 }
 
@@ -452,15 +459,14 @@ Response _serveFullFile(FileInfo fileInfo, Headers headers) {
   return Response.ok(headers: headers, body: _createFileBody(fileInfo));
 }
 
-/// Serves a single range of the file.
-Response _serveSingleRange(FileInfo fileInfo, Headers headers, Range range) {
-  final (start, end) = _calculateRangeBounds(range, fileInfo.stat.size);
-
-  // If range is invalid
-  if (start == end) {
-    return Response(416, headers: headers);
-  }
-
+/// Serves the bytes of [bounds], from its start up to but not including its
+/// end.
+Response _serveSingleRange(
+  FileInfo fileInfo,
+  Headers headers,
+  (int start, int end) bounds,
+) {
+  final (start, end) = bounds;
   return Response(
     HttpStatus.partialContent,
     headers: headers.transform(
@@ -482,14 +488,9 @@ Response _serveSingleRange(FileInfo fileInfo, Headers headers, Range range) {
 Response _serveMultipleRanges(
   FileInfo fileInfo,
   Headers headers,
-  List<Range> ranges,
+  List<(int start, int end)> bounds,
 ) {
   final boundary = 'RelicMultipartBoundary-${_boundaryToken()}';
-  final bounds = [
-    for (final range in ranges)
-      _calculateRangeBounds(range, fileInfo.stat.size),
-  ];
-
   final footer = utf8.encode('\r\n--$boundary--\r\n');
   var totalLength = footer.length;
   for (final (start, end) in bounds) {
