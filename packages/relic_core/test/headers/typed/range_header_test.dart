@@ -29,7 +29,7 @@ void main() {
     });
   });
 
-  group('RangeHeader.parse', () {
+  group('RangeHeader.parse,', () {
     group('Given an inverted byte range,', () {
       test('when parsed, '
           'then the bounds are preserved (not rejected).', () {
@@ -38,6 +38,89 @@ void main() {
         expect(header.ranges.single.start, equals(100));
         expect(header.ranges.single.end, equals(50));
       });
+    });
+
+    test('Given a first position too large for an int, '
+        'when parsed, '
+        'then a FormatException is thrown.', () {
+      expect(
+        () => RangeHeader.parse('bytes=99999999999999999999-5'),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            'Range position too large',
+          ),
+        ),
+      );
+    });
+
+    test('Given a last position too large for an int, '
+        'when parsed, '
+        'then a FormatException is thrown.', () {
+      expect(
+        () => RangeHeader.parse('bytes=0-99999999999999999999'),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            'Range position too large',
+          ),
+        ),
+      );
+    });
+
+    test('Given a first position of 18 digits, '
+        'when parsed, '
+        'then the position is kept.', () {
+      final header = RangeHeader.parse('bytes=999999999999999999-');
+
+      expect(header.ranges.single.start, equals(999999999999999999));
+    });
+
+    test('Given a first position of 20 letters, '
+        'when parsed, '
+        'then a FormatException for an invalid range is thrown.', () {
+      expect(
+        () => RangeHeader.parse('bytes=abcdefghijklmnopqrst-5'),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            'Invalid range',
+          ),
+        ),
+      );
+    });
+
+    test('Given a first position of 19 digits, '
+        'when parsed, '
+        'then a FormatException is thrown.', () {
+      expect(
+        () => RangeHeader.parse('bytes=1000000000000000000-'),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            'Range position too large',
+          ),
+        ),
+      );
+    });
+
+    test('Given a suffix length too large for an int, '
+        'when parsed, '
+        'then a FormatException is thrown.', () {
+      expect(
+        () => RangeHeader.parse('bytes=-99999999999999999999'),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            'Range position too large',
+          ),
+        ),
+      );
     });
   });
 }

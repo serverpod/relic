@@ -141,6 +141,23 @@ void main() {
     expect(response.readAsString(), completion(fileContent));
   });
 
+  test('Given a Range header whose first position is too large for an int, '
+      'when a request is made for the file, '
+      'then a 200 OK status is returned with the full body.', () async {
+    final headers = Headers.fromMap({
+      'range': ['bytes=99999999999999999999-5'],
+    });
+
+    final response = await makeRequest(
+      handler,
+      '/test_file.txt',
+      headers: headers,
+    );
+
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.readAsString(), completion(fileContent));
+  });
+
   test(
     'Given a Range header with the unit in upper case, '
     'when a request is made for the file, '
