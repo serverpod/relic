@@ -64,15 +64,9 @@ final class RangeHeader {
       final s = trimStart(value, start, end);
       final e = trimEnd(value, s, end);
       final dash = indexOfByte(value, 0x2D, s, e);
-      if (dash < 0 ||
-          _digitsEnd(value, s) != dash ||
-          _digitsEnd(value, dash + 1) != e) {
-        throw const FormatException('Invalid range');
-      }
-      final first = dash == s ? null : int.tryParse(textOf(value, s, dash));
-      final last = dash + 1 == e
-          ? null
-          : int.tryParse(textOf(value, dash + 1, e));
+      if (dash < 0) throw const FormatException('Invalid range');
+      final first = dash == s ? null : _position(value, s, dash);
+      final last = dash + 1 == e ? null : _position(value, dash + 1, e);
       if (first == null && last == null) {
         throw const FormatException('Both start and end cannot be empty');
       }
@@ -80,6 +74,19 @@ final class RangeHeader {
       start = next;
     }
     return RangeHeader(unit: unit, ranges: ranges);
+  }
+
+  /// The position the digits from [start] to [end] of [bytes] spell.
+  ///
+  /// Throws a [FormatException] when the run is empty or holds anything but
+  /// digits, or more than 18 of them, a position past the end of any
+  /// resource.
+  static int _position(Uint8List bytes, int start, int end) {
+    if (start == end || _digitsEnd(bytes, start) < end) {
+      throw const FormatException('Invalid range');
+    }
+    return digitsOf(bytes, start, end) ??
+        (throw const FormatException('Range position too large'));
   }
 
   /// The end of the run of ASCII digits at [from], up to [bytes] length.
