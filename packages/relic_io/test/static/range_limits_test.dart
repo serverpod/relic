@@ -59,6 +59,22 @@ void main() {
     },
   );
 
+  test(
+    'Given a request with more ranges than the server allows, '
+    'when a request is made for the file, '
+    'then the 416 response carries a Content-Range with the file size.',
+    () async {
+      final response = await makeRequest(
+        handler,
+        '/test_file.txt',
+        headers: rangeHeaders(17),
+      );
+
+      expect(response.statusCode, HttpStatus.requestedRangeNotSatisfiable);
+      expect(response.headers['content-range'], ['bytes */16']);
+    },
+  );
+
   group('Given an accepted multi-range request', () {
     test('when the response is created but the body is not yet read, '
         'then the file is not read until the body is consumed.', () async {
