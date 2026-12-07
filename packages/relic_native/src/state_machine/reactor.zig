@@ -315,6 +315,15 @@ pub const Reactor = struct {
         // What Dart answered since the last tick goes out first.
         self.applyDirty(nowMs());
         self.loop.poll(.zero) catch {};
+        // A request on the ready list is one Dart never took, so nothing
+        // of Dart's lets go of its connection. One whose socket is gone
+        // has only its memory left.
+        while (self.ready.pop()) |c| {
+            c.in_ready = false;
+            c.pinned = false;
+            c.dart_holds = false;
+            if (c.socket_gone) c.release();
+        }
         const now = nowMs();
         for (self.conns.items) |maybe| {
             const c = maybe orelse continue;

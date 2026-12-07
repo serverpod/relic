@@ -669,6 +669,29 @@ test "state_machine: a stopped reactor closes its idle connections" {
     try tickUntilNoConnections(r);
 }
 
+test "state_machine: a destroy frees a connection whose request Dart has not taken" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    var destroyed = false;
+    defer if (!destroyed) m.api.relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(m.api.relic_server_port(srv));
+    defer client.close();
+    try client.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+    // Ticks that take no exchange leave the request on the ready list.
+    var out: [1]*ExchangeView = undefined;
+    const until = deadlineIn(2000);
+    while (r.ready.isEmpty() and nowMs() < until) {
+        _ = m.api.relic_reactor_tick(r, 10_000, &out, 0);
+        sleepMs(1);
+    }
+    try std.testing.expect(!r.ready.isEmpty());
+
+    // The testing allocator fails the test on what the destroy leaves.
+    m.api.relic_reactor_destroy(r);
+    destroyed = true;
+}
+
 /// Ticks and takes the streamed body's chunks until its last one, for up
 /// to three seconds. Returns the bytes and the last chunk's status.
 fn readStreamedBody(r: *Reactor, v: *ExchangeView, into: []u8) !struct { len: usize, status: u8 } {
