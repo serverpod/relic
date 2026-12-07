@@ -159,6 +159,28 @@ void main() {
   });
 
   test(
+    'Given a Range header whose last position is the largest int, '
+    'when a request is made for the file, '
+    'then a 206 Partial Content status is returned up to the end of the file.',
+    () async {
+      final headers = Headers.build(
+        (mh) => mh.range = RangeHeader(
+          ranges: [Range(start: 10, end: 9223372036854775807)],
+        ),
+      );
+
+      final response = await makeRequest(
+        handler,
+        '/test_file.txt',
+        headers: headers,
+      );
+
+      expect(response.statusCode, HttpStatus.partialContent);
+      expect(response.readAsString(), completion('ABCDEF'));
+    },
+  );
+
+  test(
     'Given a Range header with the unit in upper case, '
     'when a request is made for the file, '
     'then a 206 Partial Content status is returned with the range.',

@@ -563,7 +563,8 @@ Uint8List _multipartSectionHeader(
   int end;
   if (range.start != null) {
     start = range.start!;
-    end = range.end == null ? fileSize : range.end! + 1;
+    final last = range.end;
+    end = last == null || last >= fileSize ? fileSize : last + 1;
   } else {
     start = fileSize - (range.end ?? 0);
     end = fileSize;
