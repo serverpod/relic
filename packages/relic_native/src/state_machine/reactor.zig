@@ -331,6 +331,8 @@ pub const Reactor = struct {
             const before = polled;
             polled = self.loop.now();
             now = msOf(polled);
+            // The acceptor's wake ends a wait for a socket it handed over.
+            self.takeIncoming(now);
             self.expireDeadlines(now);
             self.runDeferredRecvs();
             left_ns -|= @intCast(before.durationTo(polled).toNanoseconds());

@@ -343,12 +343,16 @@ pub fn Server(comptime Core: type) type {
             inc.* = .{ .stream = stream };
             _ = r.connections.fetchAdd(1, .monotonic);
             r.incoming.push(&inc.node);
-            // The isolate learns of it through the waiter's pipe, not a wake
-            // of the loop. Loop.wake coalesces on a flag that only a real poll
-            // clears, and a loop with nothing in flight returns from poll
-            // before that, so a wake posted to an idle loop can be the last
-            // one that reaches the kernel.
+            // A parked isolate learns of it through the waiter's pipe, not
+            // a wake of the loop. Loop.wake coalesces on a flag that only a
+            // real poll clears, and a loop with nothing in flight returns
+            // from poll before that, so a wake posted to an idle loop can be
+            // the last one that reaches the kernel.
             r.waiter.poke();
+            // A tick that waits in its poll hears no pipe. The wake ends
+            // that wait, and the tick takes the socket. It is a syscall only
+            // while the loop sleeps.
+            r.waiter.loop.wake();
             return true;
         }
 
