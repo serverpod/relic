@@ -171,7 +171,8 @@ pub const Reactor = struct {
         try self.deadlines.push(self.gpa, .{ .at = at, .slot = c.slot, .gen = c.gen });
     }
 
-    /// A slot in `conns` for `c`.
+    /// A slot in `conns` for `c`. A new slot comes with its room in
+    /// `free_slots`, so detach allocates nothing.
     fn attach(self: *Reactor, c: *Conn) !void {
         self.next_gen +%= 1;
         c.gen = self.next_gen;
@@ -179,6 +180,7 @@ pub const Reactor = struct {
             c.slot = slot;
             self.conns.items[slot] = c;
         } else {
+            try self.free_slots.ensureTotalCapacity(self.gpa, self.conns.items.len + 1);
             c.slot = @intCast(self.conns.items.len);
             try self.conns.append(self.gpa, c);
         }
@@ -189,7 +191,7 @@ pub const Reactor = struct {
     /// no connection has.
     pub fn detach(self: *Reactor, c: *Conn) void {
         self.conns.items[c.slot] = null;
-        self.free_slots.append(self.gpa, c.slot) catch {};
+        self.free_slots.appendAssumeCapacity(c.slot);
         self.live -= 1;
     }
 
