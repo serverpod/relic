@@ -236,6 +236,62 @@ test "state_machine: the receive that watches the peer while Dart holds the exch
     try tickForResponse(r, client, no_content);
 }
 
+/// A peer on a thread of its own that connects to `port` once `after_ms`
+/// have passed, and sends `request`.
+const LateClient = struct {
+    port: u16,
+    after_ms: u32,
+    request: []const u8,
+    client: ?TestClient = null,
+    err: ?anyerror = null,
+
+    fn start(self: *LateClient) !std.Thread {
+        return std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *LateClient) void {
+        sleepMs(self.after_ms);
+        self.arrive() catch |err| {
+            self.err = err;
+        };
+    }
+
+    fn arrive(self: *LateClient) !void {
+        const client = try TestClient.connect(self.port);
+        self.client = client;
+        try client.writeAll(self.request);
+    }
+};
+
+test "state_machine: a tick that waits returns with the request of a connection handed over meanwhile" {
+    const srv = try testBind(test_options);
+    const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer m.api.relic_reactor_destroy(r);
+
+    // A connection whose receive is in flight, so the tick's poll waits.
+    const first = try TestClient.connect(m.api.relic_server_port(srv));
+    defer first.close();
+    try tickUntil(r, 3000, r, hasConnection);
+
+    // A tick that left the socket with the acceptor's hand-over would
+    // wait its two seconds out and hand out nothing.
+    var late: LateClient = .{
+        .port = m.api.relic_server_port(srv),
+        .after_ms = 50,
+        .request = "GET /late HTTP/1.1\r\nHost: t\r\n\r\n",
+    };
+    const thread = try late.start();
+    var out: [4]*ExchangeView = undefined;
+    const result = m.api.relic_reactor_tick(r, 2_000_000, &out, out.len);
+    thread.join();
+    defer if (late.client) |client| client.close();
+    try std.testing.expectEqual(null, late.err);
+    try std.testing.expectEqual(1, result.count);
+    try std.testing.expectEqualStrings("/late", targetOf(out[0]));
+    respondInline(out[0], no_content);
+    try tickForResponse(r, late.client.?, no_content);
+}
+
 /// Ticks until `done(arg)` holds, for up to `ms` milliseconds. Hands out
 /// no exchange the test waits for.
 fn tickUntil(r: *Reactor, ms: i64, arg: anytype, comptime done: fn (@TypeOf(arg)) bool) !void {
