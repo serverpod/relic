@@ -1712,20 +1712,26 @@ fn writeFailed(ex: *Exchange) void {
 }
 
 /// Ends a WebSocket or a raw connection from outside its read. Sets
-/// `closed`, and the first call while the read runs cancels it.
+/// `closed`, and the first call while the read runs ends it.
 pub fn endTakenOver(ex: *Exchange) void {
     ex.signals.set(ioOf(ex), Signals.closed);
     const link = ex.link orelse return;
+    const c: *Connection = @fieldParentPtr("conn", link.conn);
     if (!ex.reading) {
         // No read to stop. A parked connection starts its task for the
         // end.
-        unparkConn(@fieldParentPtr("conn", link.conn));
+        unparkConn(c);
         return;
     }
     ex.reading = false;
     // The read ends as if the peer had nothing more to say. The write side
-    // stays open for what is still to go out.
-    link.shutdown(.recv) catch {};
+    // stays open for what is still to go out. The system call is made
+    // here and not through `io`. Dart's calls come here too, and io_uring
+    // runs a shutdown on a worker thread while this thread runs the tasks
+    // that are ready. The connection's task would close the socket then,
+    // before the worker looks the descriptor up, and the number could be
+    // another connection's by that time.
+    zio.os.net.shutdown(c.stream.socket.handle, .receive) catch {};
 }
 
 fn writeChunk(w: *std.Io.Writer, data: []const u8, chunked: bool) !void {
