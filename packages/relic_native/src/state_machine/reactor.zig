@@ -167,8 +167,8 @@ pub const Reactor = struct {
     }
 
     /// Files `c`'s deadline at `at`, under its slot and generation.
-    pub fn fileDeadline(self: *Reactor, c: *Conn, at: i64) void {
-        self.deadlines.push(self.gpa, .{ .at = at, .slot = c.slot, .gen = c.gen }) catch {};
+    pub fn fileDeadline(self: *Reactor, c: *Conn, at: i64) !void {
+        try self.deadlines.push(self.gpa, .{ .at = at, .slot = c.slot, .gen = c.gen });
     }
 
     /// A slot in `conns` for `c`.

@@ -431,7 +431,8 @@ pub const Conn = struct {
     }
 
     /// Files the connection's next deadline with the reactor when it is
-    /// earlier than the one the heap has.
+    /// earlier than the one the heap has. One the heap cannot take is
+    /// left for the next call.
     pub fn schedule(c: *Conn) void {
         var next: i64 = 0;
         for ([_]i64{ c.rx_at, c.tx_at, c.aux_at }) |at| {
@@ -439,8 +440,8 @@ pub const Conn = struct {
         }
         if (next == 0) return;
         if (c.scheduled != 0 and c.scheduled <= next) return;
+        c.reactor.fileDeadline(c, next) catch return;
         c.scheduled = next;
-        c.reactor.fileDeadline(c, next);
     }
 
     /// Acts on the deadlines that passed by `now`.

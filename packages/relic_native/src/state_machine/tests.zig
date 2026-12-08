@@ -706,6 +706,21 @@ test "state_machine: the header timeout answers a slow head with a 408" {
     try tickForResponse(r, client, "HTTP/1.1 408 Request Timeout\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
 }
 
+test "state_machine: a deadline the heap could not take is filed at the connection's next schedule" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var r: Reactor = .{ .gpa = failing.allocator(), .server = undefined, .buffers_gpa = undefined };
+    defer r.deadlines.deinit(r.gpa);
+    var c: Conn = .{ .reactor = &r, .stream = undefined };
+    c.rx_at = 1000;
+    c.schedule();
+    try std.testing.expectEqual(0, r.deadlines.count());
+
+    failing.fail_index = std.math.maxInt(usize);
+    c.schedule();
+
+    try std.testing.expectEqual(1, r.deadlines.count());
+}
+
 test "state_machine: a stopped reactor closes its idle connections" {
     const srv = try testBind(test_options);
     const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
