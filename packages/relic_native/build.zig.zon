@@ -8,8 +8,8 @@
         // ip6_only on a listener and RecvFlags.poll_first, until they are
         // upstream.
         .zio = .{
-            .url = "git+https://github.com/nielsenko/zio#10896900fae60dfe816b6fd1cb7a08f4f4f71dd1",
-            .hash = "zio-0.20.1-xHbVVNedMgDOaNWxiA9RpZ3NlMeso_eWXzoPcSbWJ6qT",
+            .url = "git+https://github.com/nielsenko/zio#24f366c657ad3265369d1ce153f125913184af35",
+            .hash = "zio-0.20.1-xHbVVCaeMgD4XRLvUNyrWM4kwb76PaEebkGJQnHfrc1S",
         },
         // lalinsky's ztls, the TLS protocol in Zig on AWS-LC's libcrypto,
         // with a session over AWS-LC's libssl until that is upstream.
