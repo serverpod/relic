@@ -1072,6 +1072,39 @@ test "hijack: a closed sink stops the read of a task the sweeper once cancelled"
     try testConnectionsEnd(r);
 }
 
+test "hijack: an abort after the peer hung up leaves the end of its input to a tick" {
+    const srv = testBind(null) orelse return error.BindFailed;
+    const r = relic_reactor_create(srv, 1) orelse return error.AttachFailed;
+    defer relic_reactor_destroy(r);
+
+    const client = try TestClient.connect(relic_server_port(srv));
+    defer client.close();
+    const v = try testExchange(r, client, "GET /raw HTTP/1.1\r\nHost: t\r\n\r\n");
+    relic_hijack(v);
+    const ex: *Exchange = @fieldParentPtr("view", v);
+    // A task that took input reads on for more, where an idle one parks.
+    try client.writeAll("x");
+    var out: [4]*ExchangeView = undefined;
+    var rounds: usize = 0;
+    while (ex.in_pending == 0 and rounds < 200) : (rounds += 1) {
+        _ = relic_reactor_tick(r, 0, &out, out.len);
+        sleepMs(5);
+    }
+    try std.testing.expect(ex.reading);
+    var events: [4]usize = undefined;
+    _ = relic_reactor_events(r, &events, events.len);
+
+    // The end of the peer's input waits in the socket, which no tick has
+    // seen.
+    client.hangUp();
+    sleepMs(20);
+    relic_abort(v);
+    // The connection's task, which closes the socket, runs in no call of
+    // Dart's, so the stop of its read finds the socket open.
+    try std.testing.expectEqual(0, relic_reactor_events(r, &events, events.len));
+    try testConnectionsEnd(r);
+}
+
 /// A writer that fails every write and counts the tries.
 const TestFailingWriter = struct {
     writer: std.Io.Writer = .{
