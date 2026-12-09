@@ -177,7 +177,14 @@ test "state_machine: a tick that waits sends Dart's response first and returns w
     try tickUntilNoConnections(r);
 }
 
-test "state_machine: the receive after a response polls first, the first one after accept does not" {
+/// Whether a receive the core wants to poll first carries the flag in this
+/// build. See Conn.recvFlags.
+const polls_first = switch (zio.ev.backend) {
+    .epoll, .kqueue => true,
+    else => false,
+};
+
+test "state_machine: the receive after a response polls first on epoll and kqueue alone, the first one after accept never does" {
     const srv = try testBind(test_options);
     const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
     defer m.api.relic_reactor_destroy(r);
@@ -193,10 +200,10 @@ test "state_machine: the receive after a response polls first, the first one aft
     respondInline(try tickForExchange(r), no_content);
     try tickForResponse(r, client, no_content);
     try std.testing.expect(c.recv_busy);
-    try std.testing.expect(c.recv.flags.poll_first);
+    try std.testing.expectEqual(polls_first, c.recv.flags.poll_first);
 }
 
-test "state_machine: the receive that watches the peer while Dart holds the exchange polls first" {
+test "state_machine: the receive that watches the peer while Dart holds the exchange polls first on epoll and kqueue alone" {
     const srv = try testBind(test_options);
     const r = m.api.relic_reactor_create(srv, 1) orelse return error.AttachFailed;
     defer m.api.relic_reactor_destroy(r);
@@ -208,7 +215,7 @@ test "state_machine: the receive that watches the peer while Dart holds the exch
     const c: *Conn = @fieldParentPtr("view", v);
     m.api.relic_watch(v);
     try tickUntil(r, 2000, c, isWatched);
-    try std.testing.expect(c.recv.flags.poll_first);
+    try std.testing.expectEqual(polls_first, c.recv.flags.poll_first);
 
     respondInline(v, no_content);
     try tickForResponse(r, client, no_content);
