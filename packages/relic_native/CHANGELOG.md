@@ -1,28 +1,46 @@
-## Unreleased
+## 2.1.0-rc.1
 - feat: A WebSocket whose upgrade asks for it with
   `WebSocketUpgrade.compression` is compressed with permessage-deflate
   (RFC 7692). zlib 1.3.1 is built into the library
 - fix: A handler that read `Request.cancelled` and streams its response
   is told when the client resets the connection. `cancelled` completes,
   the response body stream is cancelled and a graceful `close()` returns
+- fix: A request whose `Content-Length` is above 2^63 - 1 gets 400
+- fix: A client gets its response when the server closes the
+  connection with request bytes unread. The server reads what the
+  client still sends for up to a second before it closes, where the
+  close used to reset the connection
+- fix: `bind` throws a `TlsException` for an RSA key under 2048 bits
 - perf: A state machine serves each connection, in place of a task with
   a stack of its own. The isolate's thread drives it as before, in the
-  ticks between its Dart work
+  ticks between its Dart work. `core: fiber` under
+  `hooks: user_defines: relic_native:` in `pubspec.yaml` builds the
+  core with a task per connection. A set user-define builds the library
+  from source, which takes Zig
 - perf: On Linux the server waits for its sockets with epoll, in place
-  of io_uring, where a request at a low rate woke one thread more
-- perf: An idle drain lingers for a millisecond while a budget covers
-  it, and for 100 us otherwise. The budget lets the lingers hold the
-  event loop past their 100 us for an eighth of the time that passes
-- perf: A drain parks without a linger once one linger in eight or
-  fewer catches a request. One idle drain in 16 still lingers, to see
-  when lingers catch again
+  of io_uring, where a request at a low rate woke one thread more.
+  `backend: io_uring` in the same place builds for io_uring
+- perf: With nothing left to answer, the server waits up to a
+  millisecond for the next request, where it waited 100 us. A request
+  the wait catches reaches the isolate without a handoff between
+  threads. A timer or a message from another isolate is late by as long
+  as a wait holds the event loop, so what the waits take past 100 us
+  stays within an eighth of the time that passes. The waits stop once
+  one in eight or fewer catches a request. One time in 16 the server
+  still waits, to see when the waits catch again
+- perf: A connection that arrives while the server waits for a request
+  ends the wait. It was taken up when the wait ran out
 - perf: A WebSocket handler gets the messages of one read back to back,
   in one microtask. A microtask it schedules for one of them runs after
   the last
+- perf: A WebSocket message that arrives in one frame is handed to Dart
+  from the buffer it was read into, and small frames a handler sends
+  share a buffer of up to 4 KB
 - build: AWS-LC's libssl runs the TLS handshake and the records, through
   a [fork of ztls](https://github.com/nielsenko/ztls) whose session
-  works on the connection's own buffers. `bind` throws a `TlsException`
-  for an RSA key under 2048 bits
+  works on the connection's own buffers. The hybrid post-quantum key
+  exchange X25519MLKEM768 stays. TLS throughput measured 2 to 13% under
+  the build it replaces
 
 ## 2.0.1
 - fix: The request body takes its type from `relic_core`, and a request
