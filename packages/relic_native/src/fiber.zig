@@ -153,8 +153,10 @@ pub fn tick(r: *Reactor, wait_us: u32, out: [*]*ExchangeView, max: u32) TickResu
     }
     // A connection still listed is for the next tick, at once.
     if (r.resume_listed) r.pending = true;
-    // Dart asks how long a tick took only of one it let wait.
-    r.tick_us = if (wait_us == 0) 0 else @intCast(@min(started.durationTo(zio.now()).toMicroseconds(), std.math.maxInt(u32)));
+    // Dart asks how long a tick took only of one it let wait. Whole
+    // microseconds, rounded down as clockUs rounds its readings, so a tick
+    // reports no more than the clock moved. toMicroseconds rounds up.
+    r.tick_us = if (wait_us == 0) 0 else @intCast(@min(started.durationTo(zio.now()).toNanoseconds() / std.time.ns_per_us, std.math.maxInt(u32)));
     var n: u32 = 0;
     while (n < max) : (n += 1) {
         const node = r.ready.pop() orelse break;
