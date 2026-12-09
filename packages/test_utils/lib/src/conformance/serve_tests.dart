@@ -401,6 +401,48 @@ void serveTests(AdapterConformance conformance) {
     },
   );
 
+  group('Given a server that routes a public and an internal host,', () {
+    setUp(() async {
+      final router = RelicRouter()
+        ..get('public.example/index', (_) => Response.ok())
+        ..get('internal.example/secret', (_) => Response.ok());
+      await scheduleServer(
+        routeWith(router, useHostWhenRouting: true)(
+          respondWith((_) => Response.notFound()),
+        ),
+      );
+    });
+
+    Future<String> rawGet(String host, String target) => rawExchange(
+      serverPort(),
+      'GET $target HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n',
+    );
+
+    test('when a path to the public host climbs into the internal host, '
+        'then the client receives a 404.', () async {
+      final reply = await rawGet(
+        'public.example',
+        '/../internal.example/secret',
+      );
+
+      expect(reply, startsWith('HTTP/1.1 404'));
+    });
+
+    test('when a path to the public host climbs and stays inside it, '
+        'then the client receives a 200.', () async {
+      final reply = await rawGet('public.example', '/x/../index');
+
+      expect(reply, startsWith('HTTP/1.1 200'));
+    });
+
+    test('when the host ".." asks for the internal host as a path, '
+        'then the client receives a 404.', () async {
+      final reply = await rawGet('..', '/internal.example/secret');
+
+      expect(reply, startsWith('HTTP/1.1 404'));
+    });
+  });
+
   test('Given a response with a Connection header that does not parse, '
       'when it is sent, then the client receives a 500', () async {
     await scheduleServer(

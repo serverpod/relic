@@ -1,4 +1,7 @@
 ## Unreleased
+- fix: With `useHostWhenRouting`, a request reaches only the routes of its own host
+  - A `..` in the path cannot remove the host. A target that an adapter hands over as bytes, as `relic_native` does, could select another virtual host that way
+  - A host that is empty, `.` or `..` has no route. The first path segment was routed as the host in its place
 - feat: `WebSocketUpgrade.compression` turns on permessage-deflate (RFC 7692) for a WebSocket, within the bounds of a `WebSocketCompression`: the windows, context takeover, the level and the size under which a message goes out as is
   - A WebSocket is compressed only when its upgrade asks for it, on every adapter. `relic_io` used to accept a client's offer with the defaults of `dart:io`. Pass `compression: WebSocketCompression.defaults` to keep doing so
   - Off is the default for two reasons. Compression keeps zlib state for every connection, about 100 KB more on an idle one as measured, and any client can ask for it. It is a security concern as well: a message that holds a secret beside text an attacker chooses gives the secret away through its compressed length, as in the CRIME and BREACH attacks

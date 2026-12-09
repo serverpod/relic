@@ -141,14 +141,7 @@ class _RoutingMiddlewareBuilder<T extends Object> {
   Handler call(Handler next) {
     return (req) {
       final result = useHostWhenRouting
-          ? _router.lookupPath(
-              req.method,
-              NormalizedPath.fromSegments([
-                req.url.host,
-                ...req.target.pathSegments,
-              ]),
-              backtrack: backtrack,
-            )
+          ? _lookupWithHost(req)
           : _router.lookupPath(
               req.method,
               req.target.normalizedPath,
@@ -165,6 +158,21 @@ class _RoutingMiddlewareBuilder<T extends Object> {
       final handler = _toHandler(match.value);
       return handler(req);
     };
+  }
+
+  /// The lookup result for the host of [req] followed by its path.
+  ///
+  /// A host that is empty, `.` or `..` has no route.
+  LookupResult<T> _lookupWithHost(Request req) {
+    final segments = req.target.pathSegments;
+    final path = NormalizedPathInternal.fromHostAndPathSegments(
+      req.url.host,
+      segments,
+    );
+    if (path == null) {
+      return PathMiss(NormalizedPathInternal.fromPathSegments(segments));
+    }
+    return _router.lookupPath(req.method, path, backtrack: backtrack);
   }
 }
 

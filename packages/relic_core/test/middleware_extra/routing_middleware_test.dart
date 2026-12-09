@@ -882,7 +882,7 @@ void main() {
     });
   });
 
-  group('Given virtual hosting with an internal and a public host', () {
+  group('Given virtual hosting with an internal and a public host,', () {
     Handler handlerFor(Router<int> router) => const Pipeline()
         .addMiddleware(
           routeWith(
@@ -927,6 +927,78 @@ void main() {
         'then it is served.', () async {
       expect(await statusFor('/index'), 200);
     });
+
+    Future<int> statusForBytes(String host, String rawPath) async {
+      final request = RequestInternal.create(
+        Method.get,
+        null,
+        null,
+        target: RequestTarget.fromBytes(ascii.encode(rawPath)),
+        authority: host,
+      );
+      final result = await handlerFor(vhostRouter())(request);
+      return (result as Response).statusCode;
+    }
+
+    for (final rawPath in [
+      '/../admin.internal/secret',
+      '/x/../../admin.internal/secret',
+      '/index/../../admin.internal/secret',
+    ]) {
+      test('when the public host gets "$rawPath" in a target from bytes, '
+          'then the internal host is not served.', () async {
+        expect(await statusForBytes('public.example.com', rawPath), 404);
+      });
+    }
+
+    test('when the public host gets "/x/../index" in a target from bytes, '
+        'then its route is served.', () async {
+      expect(await statusForBytes('public.example.com', '/x/../index'), 200);
+    });
+
+    for (final host in ['.', '..', '%2e%2e']) {
+      test('when the host "$host" gets "/admin.internal/secret", '
+          'then the internal host is not served.', () async {
+        expect(await statusForBytes(host, '/admin.internal/secret'), 404);
+      });
+    }
+
+    test('when a request without a host gets "/admin.internal/secret", '
+        'then the internal host is not served.', () async {
+      final request = RequestInternal.create(
+        Method.get,
+        Uri.parse('http:///admin.internal/secret'),
+        null,
+      );
+
+      final result = await handlerFor(vhostRouter())(request);
+
+      expect((result as Response).statusCode, 404);
+    });
+  });
+
+  test('Given virtual hosting with a route for any host, '
+      'when the host ".." asks for the route, '
+      'then it is not served.', () async {
+    final router = Router<int>()..get(':host/index', 1);
+    final handler = const Pipeline()
+        .addMiddleware(
+          routeWith(
+            router,
+            useHostWhenRouting: true,
+            toHandler: (i) => respondWith((_) => Response.ok()),
+          ),
+        )
+        .addHandler(respondWith((_) => Response.notFound()));
+    final request = RequestInternal.create(
+      Method.get,
+      Uri.parse('http://../index'),
+      null,
+    );
+
+    final result = await handler(request);
+
+    expect((result as Response).statusCode, 404);
   });
 
   group('Given routes for an admin path and a public catch-all', () {
