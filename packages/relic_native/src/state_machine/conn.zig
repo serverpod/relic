@@ -551,8 +551,17 @@ pub const Conn = struct {
 
     /// The flags of the receive about to be posted. poll_first skips a
     /// receive bound to fail, and epoll and kqueue allow it only after a
-    /// read that left the socket empty (RecvFlags.poll_first).
+    /// read that left the socket empty (RecvFlags.poll_first). Only a
+    /// build for one of the two sets it. io_uring takes the hint as it
+    /// stands, in the kernel, where the receive of a full loop finds its
+    /// bytes waiting and pays for a poll on top. A GCP c4 guest served
+    /// about 4% fewer requests with it. zio's linux backend picks
+    /// io_uring at run time, so it sets none either.
     fn recvFlags(c: *const Conn) zio.os.net.RecvFlags {
+        switch (zio.ev.backend) {
+            .epoll, .kqueue => {},
+            else => return .{},
+        }
         return .{ .poll_first = c.recv_poll_first and c.recv_drained };
     }
 
