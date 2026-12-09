@@ -277,6 +277,65 @@ jobs:
           dart test --reporter=expanded 2>&1 | tee test.log
           grep -qE 'All( other)? tests passed' test.log
 
+  # relic_native's Dart suite on io_uring, on each connection core. Every
+  # other Dart job runs Linux on epoll, which build.zig defaults to. Here
+  # the backend user-define in the workspace's pubspec picks io_uring.
+  native_io_uring:
+    name: Run relic_native Tests On io_uring (${{ matrix.core }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        core: [fiber, state_machine]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Setup Dart
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Cache Dart Dependencies
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.PUB_CACHE_PATH }}
+          key: ${{ runner.os }}-pub-cache-stable
+          restore-keys: ${{ runner.os }}-pub-cache-
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Pick The Core And io_uring
+        shell: bash
+        run: |
+          cat >> pubspec.yaml <<EOF
+
+          hooks:
+            user_defines:
+              relic_native:
+                core: ${{ matrix.core }}
+                backend: io_uring
+          EOF
+
+      - name: Install Dependencies
+        run: dart pub get
+
+      # RELIC_NATIVE_BACKEND has native_backend_test.dart check which
+      # backend the hook built for, as RELIC_NATIVE_CORE does for the core.
+      - name: Run Tests
+        working-directory: packages/relic_native
+        shell: bash
+        env:
+          RELIC_NATIVE_CORE: ${{ matrix.core }}
+          RELIC_NATIVE_BACKEND: io_uring
+        run: |
+          dart test --reporter=expanded 2>&1 | tee test.log
+          grep -qE 'All( other)? tests passed' test.log
+
   zig_tests:
     name: Run Zig Tests (${{ matrix.os }}, ${{ matrix.core }})
     runs-on: ${{ matrix.os }}

@@ -3,6 +3,8 @@ library;
 
 import 'dart:ffi';
 
+import 'package:ffi/ffi.dart';
+
 /// Mirrors `Options` in src/abi.zig.
 final class Options extends Struct {
   @Uint32()
@@ -130,6 +132,11 @@ external int initDartApi(Pointer<Void> data);
 /// 1 for the state machine core.
 @Native<Uint8 Function()>(symbol: 'relic_native_core', isLeaf: true)
 external int nativeCore();
+
+/// The event loop backend the library is built for, by zio's name for it,
+/// such as `epoll`, `io_uring`, `kqueue` or `iocp`.
+@Native<Pointer<Utf8> Function()>(symbol: 'relic_native_backend', isLeaf: true)
+external Pointer<Utf8> nativeBackend();
 
 /// The server for [group], bound now or by another isolate before. Null
 /// with the reason in [failure], a `BindFailure`, when binding fails.
