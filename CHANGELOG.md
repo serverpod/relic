@@ -1,7 +1,4 @@
-## Unreleased
-- fix: With `useHostWhenRouting`, a request reaches only the routes of its own host
-  - A `..` in the path cannot remove the host. A target that an adapter hands over as bytes, as `relic_native` does, could select another virtual host that way
-  - A host that is empty, `.` or `..` has no route. The first path segment was routed as the host in its place
+## 2.1.0-rc.1
 - feat: `WebSocketUpgrade.compression` turns on permessage-deflate (RFC 7692) for a WebSocket, within the bounds of a `WebSocketCompression`: the windows, context takeover, the level and the size under which a message goes out as is
   - A WebSocket is compressed only when its upgrade asks for it, on every adapter. `relic_io` used to accept a client's offer with the defaults of `dart:io`. Pass `compression: WebSocketCompression.defaults` to keep doing so
   - Off is the default for two reasons. Compression keeps zlib state for every connection, about 100 KB more on an idle one as measured, and any client can ask for it. It is a security concern as well: a message that holds a secret beside text an attacker chooses gives the secret away through its compressed length, as in the CRIME and BREACH attacks
@@ -11,6 +8,19 @@
 - feat: `RequestTarget.fromHead` takes an origin-form request target where it sits in the bytes of a request head, for an adapter that parses the request line itself
   - The bytes are read in place and not copied, so the head must not change afterwards
   - One scan finds the query and what `validate` checks
+- feat: `CookieHeader.valueOf` returns the value of the first cookie with a name. On a parsed header it reads the wire bytes and builds no `Cookie` for the other cookies
+- fix: With `useHostWhenRouting`, a request reaches only the routes of its own host
+  - A `..` in the path cannot remove the host. A target that an adapter hands over as bytes, as `relic_native` does, could select another virtual host that way
+  - A host that is empty, `.` or `..` has no route. The first path segment was routed as the host in its place
+- fix: `relic_io` sends a 204 or a 304 without `Content-Length` (RFC 9110 8.6). It sent `content-length: 0`
+- fix: `relic_io` sends each chunk of a streamed body as the stream produces it. Small chunks used to wait until 8 KB had gathered or the stream ended
+- fix: A `RelicApp` started while another one closes still hot reloads. The subscription to the VM service's isolate events is made once and kept
+- fix: `StaticHandler` treats a `Range`, `If-None-Match` or `If-Modified-Since` header it cannot parse as absent, and an `If-Range` it cannot parse as a mismatch. Such a request gets the whole file with a 200, where it got 400
+  - A `Range` in a unit other than `bytes` is ignored
+  - Dates are compared at whole seconds, so an `If-Modified-Since` or an `If-Range` that echoes `Last-Modified` matches
+  - A range that selects no bytes is dropped. With no range left the answer is 416, and a 416 carries `Content-Range: bytes */<size>`
+  - `RangeHeader` skips empty list elements and rejects a position of more than 18 digits
+- perf: Less work per request in `relic_core` and `relic_headers`: a matched request is routed without type tests, a lookup makes its parameter map on its first capture, a response is written without closures, and header values are decoded without one
 
 ## 2.0.1
 - fix: `ContentTypeHeader` follows the media type grammar of RFC 9110 8.3.1. It reads the bytes with the scanner the other typed headers use, in place of the regular expressions of `http_parser`, and a value parses in about a seventh of the time
