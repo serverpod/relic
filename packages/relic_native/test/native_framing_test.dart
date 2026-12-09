@@ -97,6 +97,16 @@ void main() {
     expect(reply, startsWith('HTTP/1.1 400'));
   });
 
+  test('Given a Content-Length of 2^63, when it is sent, '
+      'then the server answers 400 and closes.', () async {
+    final reply = await send(
+      'POST / HTTP/1.1\r\nHost: x\r\n'
+      'Content-Length: 9223372036854775808\r\n\r\n',
+    );
+
+    expect(reply, startsWith('HTTP/1.1 400'));
+  });
+
   test('Given a Content-Length beside a Transfer-Encoding, when it is sent, '
       'then the server answers 400 and closes', () async {
     final reply = await send(
