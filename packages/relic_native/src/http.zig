@@ -448,7 +448,9 @@ pub fn isToken(name: []const u8) bool {
 
 /// A Content-Length value, 1*DIGIT (RFC 9110 8.6). std.fmt.parseInt
 /// would also take a sign and `_` separators, which a proxy in front
-/// reads as another length or not at all.
+/// reads as another length or not at all. No length above the largest
+/// signed 64-bit number passes. Dart reads the length as a signed int,
+/// where such a value comes out negative.
 pub fn parseContentLength(value: []const u8) ?u64 {
     if (value.len == 0) return null;
     var length: u64 = 0;
@@ -457,6 +459,7 @@ pub fn parseContentLength(value: []const u8) ?u64 {
         length = std.math.mul(u64, length, 10) catch return null;
         length = std.math.add(u64, length, c - '0') catch return null;
     }
+    if (length > std.math.maxInt(i64)) return null;
     return length;
 }
 
@@ -876,7 +879,6 @@ test "head: a field value refuses control characters but a tab" {
 test "head: Content-Length is decimal digits and nothing else" {
     try std.testing.expectEqual(@as(?u64, 0), parseContentLength("0"));
     try std.testing.expectEqual(@as(?u64, 1234567890), parseContentLength("1234567890"));
-    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseContentLength("18446744073709551615"));
     try std.testing.expectEqual(@as(?u64, null), parseContentLength(""));
     try std.testing.expectEqual(@as(?u64, null), parseContentLength("+10"));
     try std.testing.expectEqual(@as(?u64, null), parseContentLength("-1"));
@@ -884,6 +886,12 @@ test "head: Content-Length is decimal digits and nothing else" {
     try std.testing.expectEqual(@as(?u64, null), parseContentLength("10 "));
     try std.testing.expectEqual(@as(?u64, null), parseContentLength("0x10"));
     try std.testing.expectEqual(@as(?u64, null), parseContentLength("18446744073709551616"));
+}
+
+test "head: Content-Length above the largest signed 64-bit number is refused" {
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(i64)), parseContentLength("9223372036854775807"));
+    try std.testing.expectEqual(@as(?u64, null), parseContentLength("9223372036854775808"));
+    try std.testing.expectEqual(@as(?u64, null), parseContentLength("18446744073709551615"));
 }
 
 test "head: a request target is visible ASCII and nothing else" {
