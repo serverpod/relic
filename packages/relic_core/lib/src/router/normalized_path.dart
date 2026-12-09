@@ -123,6 +123,29 @@ class NormalizedPath {
 
 /// The routing path, not exported from relic_core.dart.
 extension NormalizedPathInternal on NormalizedPath {
+  /// The routing path of [host] followed by [segments], or `null` when
+  /// [host] names no host.
+  ///
+  /// A [host] that is empty, `.` or `..` names no host. [segments] are split
+  /// and decoded the way [Uri.pathSegments] does it. Empty and `.` segments
+  /// are dropped. A `..` removes the segment before it and never [host], so
+  /// a path cannot reach the routes of another host.
+  static NormalizedPath? fromHostAndPathSegments(
+    String host,
+    List<String> segments,
+  ) {
+    if (host.isEmpty || host == '.' || host == '..') return null;
+    final result = <String>[host];
+    for (final segment in segments) {
+      if (segment == '..') {
+        if (result.length > 1) result.removeLast();
+      } else if (segment != '.' && segment.isNotEmpty) {
+        result.add(segment);
+      }
+    }
+    return NormalizedPath._(List.unmodifiable(result));
+  }
+
   /// From segments split and decoded the way [Uri.pathSegments] does it,
   /// such as [RequestTarget.pathSegments]. The list is reused as is when it
   /// is already normalized, so it must be unmodifiable.

@@ -19,6 +19,9 @@ part of 'router.dart';
 ///   ..get('*/health', healthHandler);  // Matches any host
 /// ```
 ///
+/// The host is always the first segment of the lookup. A `..` in the path
+/// cannot remove it, and a host that is empty, `.` or `..` matches no route.
+///
 /// When `useHostWhenRouting` is `false` (the default), routing works as normal
 /// using only the request path.
 ///
