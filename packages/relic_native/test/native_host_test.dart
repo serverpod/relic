@@ -146,4 +146,56 @@ void main() {
 
     expect(splitHead(reply).body, 'http://a.example/?y=1');
   });
+
+  test('Given an asterisk-form target, when it is sent, '
+      'then the server answers 400.', () async {
+    await serve(InternetAddress.loopbackIPv4);
+
+    final reply = await send(
+      InternetAddress.loopbackIPv4,
+      'OPTIONS * HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n\r\n',
+    );
+
+    expect(reply, startsWith('HTTP/1.1 400'));
+  });
+
+  test('Given an authority-form target, when it is sent, '
+      'then the server answers 400.', () async {
+    await serve(InternetAddress.loopbackIPv4);
+
+    final reply = await send(
+      InternetAddress.loopbackIPv4,
+      'CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n'
+      'Connection: close\r\n\r\n',
+    );
+
+    expect(reply, startsWith('HTTP/1.1 400'));
+  });
+
+  test('Given an absolute-form target whose scheme starts with a digit, '
+      'when it is sent, '
+      'then the server answers 400.', () async {
+    await serve(InternetAddress.loopbackIPv4);
+
+    final reply = await send(
+      InternetAddress.loopbackIPv4,
+      'GET 1ttp://a.example/x HTTP/1.1\r\nHost: a.example\r\n'
+      'Connection: close\r\n\r\n',
+    );
+
+    expect(reply, startsWith('HTTP/1.1 400'));
+  });
+
+  test('Given an absolute-form target without an authority, when it is sent, '
+      'then the server answers 400.', () async {
+    await serve(InternetAddress.loopbackIPv4);
+
+    final reply = await send(
+      InternetAddress.loopbackIPv4,
+      'GET http:///x HTTP/1.1\r\nHost: a.example\r\n'
+      'Connection: close\r\n\r\n',
+    );
+
+    expect(reply, startsWith('HTTP/1.1 400'));
+  });
 }
