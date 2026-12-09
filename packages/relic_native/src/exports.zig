@@ -4,6 +4,7 @@
 //! `Core` of `Abi(Core)`, and exports its calls with `exportAll`.
 
 const std = @import("std");
+const zio = @import("zio");
 const dart = @import("dart_dl");
 const abi = @import("abi.zig");
 const ws = @import("ws.zig");
@@ -77,6 +78,12 @@ pub fn Abi(comptime Core: type) type {
         /// core, 1 for the state machine core.
         pub fn relic_native_core() callconv(.c) u8 {
             return Core.id;
+        }
+
+        /// The event loop backend this library is built for, by zio's
+        /// name for it, such as `epoll`, `io_uring`, `kqueue` or `iocp`.
+        pub fn relic_native_backend() callconv(.c) [*:0]const u8 {
+            return @tagName(zio.ev.backend);
         }
 
         /// Creates the server for `group`, or returns the one that exists,
