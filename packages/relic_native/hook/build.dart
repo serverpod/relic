@@ -10,8 +10,8 @@ import 'package:relic_native/src/native_target.dart';
 /// A published package carries a prebuilt library per target under
 /// `binary/`, so consumers need no toolchain. A source checkout has no
 /// `binary/` and compiles with zig instead, and so does a package whose
-/// `core` user-define is set, since the prebuilt libraries have the
-/// default.
+/// `core` or `backend` user-define is set, since the prebuilt libraries
+/// have the defaults.
 ///
 /// A target the package does not support gets no asset and no error, so
 /// `dart test` in the workspace stays green on such a host. The Dart side
@@ -30,8 +30,9 @@ Future<void> main(List<String> args) async {
     );
 
     final core = _core(input);
+    final backend = _backend(input);
     final File library;
-    if (prebuilt.existsSync() && core == null) {
+    if (prebuilt.existsSync() && core == null && backend == null) {
       library = prebuilt;
       output.dependencies.add(prebuilt.uri);
     } else {
@@ -41,6 +42,7 @@ Future<void> main(List<String> args) async {
           outputDirectory: input.outputDirectory,
           cacheDirectory: input.outputDirectoryShared.resolve('zig-cache/'),
           core: core,
+          backend: backend,
         );
       } on StateError catch (e, st) {
         throw BuildError(
@@ -91,6 +93,33 @@ String? _core(BuildInput input) {
   throw BuildError(
     message:
         'relic_native: user-define core is "$core", not fiber or state_machine.',
+  );
+}
+
+/// The event loop backend the `backend` user-define picks, one of zio's,
+/// or null for build.zig's default. A set one builds the library from
+/// source, which takes zig:
+///
+/// ```yaml
+/// hooks:
+///   user_defines:
+///     relic_native:
+///       backend: io_uring
+/// ```
+///
+/// The name is checked here, since zig builds the default backend for a
+/// name zio does not have and exits with 0.
+String? _backend(BuildInput input) {
+  final backend = input.userDefines['backend'];
+  if (backend == null) return null;
+  if (backend
+      case 'poll' || 'linux' || 'epoll' || 'kqueue' || 'io_uring' || 'iocp') {
+    return backend as String;
+  }
+  throw BuildError(
+    message:
+        'relic_native: user-define backend is "$backend", not poll, linux, '
+        'epoll, kqueue, io_uring or iocp.',
   );
 }
 
