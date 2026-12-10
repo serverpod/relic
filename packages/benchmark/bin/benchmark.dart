@@ -1,14 +1,13 @@
 // ignore_for_file: avoid_print
-import 'dart:async';
 import 'dart:developer';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:benchmark/src/completion_script_carapace.dart';
 import 'package:benchmark/src/dispatch_benchmark.dart';
 import 'package:benchmark/src/headers_benchmark.dart';
 import 'package:benchmark_harness/perf_benchmark_harness.dart';
 import 'package:cli_tools/cli_tools.dart';
+import 'package:config/command.dart';
 import 'package:config/config.dart';
 import 'package:git/git.dart';
 import 'package:path/path.dart' as p;
@@ -367,7 +366,7 @@ File _defaultFile() {
 }
 
 class RunCommand extends BetterCommand<RunOption<dynamic>, void> {
-  RunCommand({super.env}) : super(options: RunOption.values);
+  RunCommand() : super(options: RunOption.values);
 
   @override
   final description = 'Run comparative router benchmarks';
@@ -376,13 +375,11 @@ class RunCommand extends BetterCommand<RunOption<dynamic>, void> {
   final name = 'run';
 
   @override
-  FutureOr<void>? runWithConfig(
-    Configuration<RunOption<dynamic>> commandConfig,
-  ) async {
-    final file = commandConfig.value(RunOption.file);
-    final pause = commandConfig.value(RunOption.pause);
-    final iterations = commandConfig.value(RunOption.iterations);
-    final storeInNotes = commandConfig.value(RunOption.storeInNotes);
+  Future<void> run(CommandContext<RunOption<dynamic>, void> context) async {
+    final file = context.config.value(RunOption.file);
+    final pause = context.config.value(RunOption.pause);
+    final iterations = context.config.value(RunOption.iterations);
+    final storeInNotes = context.config.value(RunOption.storeInNotes);
 
     final git = await GitDir.fromExisting(p.current, allowSubdirectory: true);
     if (storeInNotes && !await git.isWorkingTreeClean()) {
@@ -434,7 +431,7 @@ enum ExtractOption<V> implements OptionDefinition<V> {
 }
 
 class ExtractCommand extends BetterCommand<ExtractOption<dynamic>, void> {
-  ExtractCommand({super.env}) : super(options: ExtractOption.values);
+  ExtractCommand() : super(options: ExtractOption.values);
 
   @override
   final description = 'Extract benchmark data';
@@ -443,11 +440,9 @@ class ExtractCommand extends BetterCommand<ExtractOption<dynamic>, void> {
   final name = 'extract';
 
   @override
-  FutureOr<void>? runWithConfig(
-    Configuration<ExtractOption<dynamic>> commandConfig,
-  ) async {
-    final from = commandConfig.value(ExtractOption.from);
-    final to = commandConfig.value(ExtractOption.to);
+  Future<void> run(CommandContext<ExtractOption<dynamic>, void> context) async {
+    final from = context.config.value(ExtractOption.from);
+    final to = context.config.value(ExtractOption.to);
 
     final git = await GitDir.fromExisting(p.current, allowSubdirectory: true);
     final result = await git.runCommand([
@@ -497,13 +492,10 @@ Future<int> main(List<String> args) async {
     'benchmark',
     'Relic Benchmark Tool',
     setLogLevel: setLogLevel,
-    enableCompletionCommand: true,
-    embeddedCompletions: [completionScriptCarapace],
   )..addCommands([RunCommand(), ExtractCommand()]);
   try {
     await runner.run(args);
-  } on UsageException catch (ex) {
-    print('${ex.message}\n\n${ex.usage}');
+  } on UsageException {
     return 1;
   }
   return 0;
