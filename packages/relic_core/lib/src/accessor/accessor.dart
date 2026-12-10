@@ -152,6 +152,11 @@ mixin AccessorStateMixin<K, R> {
   void adoptCache(AccessorStateMixin<K, R> other) {
     final adopted = other._cache;
     if (adopted == null) return;
+    if (_cache == null) {
+      // Nothing to merge with, so one copy of the triples does.
+      _cache = List.of(adopted);
+      return;
+    }
     for (var i = 0; i < adopted.length; i += 3) {
       _put(adopted[i], adopted[i + 1], adopted[i + 2]);
     }
