@@ -162,6 +162,17 @@ mixin AccessorStateMixin<K, R> {
     }
   }
 
+  /// Takes the cache of [other] in place of this one's, with no copy.
+  ///
+  /// [other] is left without a cache and decodes again on its next read.
+  /// This fits an owner that takes over the storage of [other] as well
+  /// and lets [other] go.
+  @protected
+  void takeCache(AccessorStateMixin<K, R> other) {
+    _cache = other._cache;
+    other._cache = null;
+  }
+
   /// Records [value] as the decoded form of [raw] for [accessor].
   ///
   /// [raw] is whatever [call] will decode from for this accessor, so a
