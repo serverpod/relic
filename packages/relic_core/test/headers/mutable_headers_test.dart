@@ -45,6 +45,42 @@ void main() {
     expect(headers['foo'], ['bar']);
   });
 
+  test('Given a typed value assigned in Headers.build, '
+      'when it is read from the built headers, '
+      'then the same object comes back.', () {
+    const etag = ETagHeader(value: 'a');
+
+    final headers = Headers.build((mh) => mh.etag = etag);
+
+    expect(headers.etag, same(etag));
+  });
+
+  test('Given headers whose typed value was read, '
+      'when a transform leaves that header alone, '
+      'then the transformed headers return the same object.', () {
+    final original = Headers.build(
+      (mh) => mh.etag = const ETagHeader(value: 'a'),
+    );
+    final etag = original.etag;
+
+    final transformed = original.transform((mh) => mh['x-other'] = ['1']);
+
+    expect(transformed.etag, same(etag));
+  });
+
+  test('Given headers whose typed value was read, '
+      'when a transform assigns another value to that header, '
+      'then the original headers return the same object as before.', () {
+    final original = Headers.build(
+      (mh) => mh.etag = const ETagHeader(value: 'a'),
+    );
+    final etag = original.etag;
+
+    original.transform((mh) => mh.etag = const ETagHeader(value: 'b'));
+
+    expect(original.etag, same(etag));
+  });
+
   group('Given a header value carrying a line break', () {
     test('when it is assigned, '
         'then it is rejected rather than written verbatim.', () {
