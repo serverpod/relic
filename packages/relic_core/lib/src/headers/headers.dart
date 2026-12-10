@@ -104,7 +104,7 @@ final class Headers extends HeaderStore
   Headers transform(void Function(MutableHeaders) update) {
     final mutable = MutableHeaders._(_store.toMutable())..adoptCache(this);
     update(mutable);
-    return Headers._(mutable._store)..adoptCache(mutable);
+    return Headers._(mutable._store)..takeCache(mutable);
   }
 
   @override
