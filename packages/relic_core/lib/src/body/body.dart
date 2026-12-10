@@ -580,11 +580,32 @@ class MaxBodySizeExceeded implements Exception {
 
 /// The UTF-8 bytes of [text].
 ///
-/// `utf8.encode` takes 3.7 us over a 1.3 KB ASCII string and this loop
-/// 1.6 us, so the encoder only runs from the first non-ASCII code unit on.
+/// An ASCII code unit is its own UTF-8 byte, so the loops copy units up to
+/// the first that is not ASCII and the encoder takes over from there. Over
+/// ASCII text `utf8.encode` runs 49 instructions a character and the first
+/// loop 11, measured in AOT on x64.
+///
+/// The first loop takes four units a turn with one ASCII test for the four.
+/// Every index it uses is below `text.length`, the length of the output as
+/// well, so the bounds checks are off. With the checks on, AOT runs the
+/// loop slower than one unit a turn.
+@pragma('vm:unsafe:no-bounds-checks')
 Uint8List _encodeUtf8(String text) {
-  final out = Uint8List(text.length);
-  for (var i = 0; i < text.length; i++) {
+  final length = text.length;
+  final out = Uint8List(length);
+  var i = 0;
+  for (final end = length - 3; i < end; i += 4) {
+    final a = text.codeUnitAt(i);
+    final b = text.codeUnitAt(i + 1);
+    final c = text.codeUnitAt(i + 2);
+    final d = text.codeUnitAt(i + 3);
+    if ((a | b | c | d) >= 0x80) break;
+    out[i] = a;
+    out[i + 1] = b;
+    out[i + 2] = c;
+    out[i + 3] = d;
+  }
+  for (; i < length; i++) {
     final unit = text.codeUnitAt(i);
     if (unit >= 0x80) return _encodeUtf8Tail(text, out, i);
     out[i] = unit;

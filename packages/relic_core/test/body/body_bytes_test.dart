@@ -60,6 +60,26 @@ void main() {
     },
   );
 
+  test('Given ASCII strings of every length up to nine, '
+      'when a body is made from each, '
+      'then its bytes are the UTF-8 encoding.', () {
+    for (var length = 0; length <= 9; length++) {
+      final text = 'abcdefghi'.substring(0, length);
+
+      expect(Body.fromString(text).bytes, utf8.encode(text), reason: text);
+    }
+  });
+
+  test('Given a non-ASCII character at each of the first nine places, '
+      'when a body is made from each string, '
+      'then its bytes are the UTF-8 encoding.', () {
+    for (var place = 0; place < 9; place++) {
+      final text = 'abcdefghi'.replaceRange(place, place + 1, 'æ');
+
+      expect(Body.fromString(text).bytes, utf8.encode(text), reason: text);
+    }
+  });
+
   test('Given a string with an unpaired surrogate after ASCII, '
       'when a body is made from it, '
       'then its bytes match utf8.encode including the replacement.', () {
