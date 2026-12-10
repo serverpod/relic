@@ -35,7 +35,10 @@ final class ByteHeaderStore extends HeaderStore implements ByteHeaderSource {
   List<Uint8List?>? _fieldRaw;
   List<HeaderName>? _names;
   Map<HeaderName, UnmodifiableListView<String>>? _values;
-  Map<HeaderName, List<Uint8List>>? _rawValues;
+
+  /// The list [rawValues] made for a name, at the index of the name's
+  /// first field.
+  List<List<Uint8List>?>? _fieldRawValues;
 
   ByteHeaderStore(this.bytes, this.slots)
     : assert(slots.length % 4 == 0, 'four slots per field');
@@ -129,15 +132,18 @@ final class ByteHeaderStore extends HeaderStore implements ByteHeaderSource {
 
   @override
   List<Uint8List> rawValues(HeaderName name) {
-    final cache = _rawValues ??= {};
-    final cached = cache[name];
-    if (cached != null) return cached;
-    final found = <Uint8List>[
-      for (var i = 0; i < fieldCount; i++)
-        if (_matches(i, name)) _rawAt(i),
-    ];
-    if (found.isEmpty) return const [];
-    return cache[name] = found;
+    final count = fieldCount;
+    for (var i = 0; i < count; i++) {
+      if (!_matches(i, name)) continue;
+      final lists = _fieldRawValues ??= List.filled(count, null);
+      if (lists[i] case final cached?) return cached;
+      final found = [_rawAt(i)];
+      for (var j = i + 1; j < count; j++) {
+        if (_matches(j, name)) found.add(_rawAt(j));
+      }
+      return lists[i] = found;
+    }
+    return const [];
   }
 
   Uint8List _rawAt(int i) {
