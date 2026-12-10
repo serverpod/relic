@@ -8,8 +8,8 @@ environment:
 resolution: workspace
 
 dependencies:
-  relic: ^2.1.0-rc.1
-  relic_native: ^2.1.0-rc.1
+  relic: ^2.1.0-rc.2
+  relic_native: ^2.1.0-rc.2
 
 dev_dependencies:
   http: any
