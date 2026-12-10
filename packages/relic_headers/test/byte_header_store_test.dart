@@ -59,7 +59,7 @@ void main() {
     }
   });
 
-  group('Given a byte store with a known, a custom and a repeated field', () {
+  group('Given a byte store with a known, a custom and a repeated field,', () {
     late ByteHeaderStore store;
 
     setUp(() {
@@ -90,6 +90,34 @@ void main() {
 
     test('when rawValue is read for an absent name, then it is null', () {
       expect(store.rawValue(HeaderName.accept), isNull);
+    });
+
+    test('when rawValues is read for a repeated name, '
+        'then it holds a view of each value in field order.', () {
+      final raws = store.rawValues(HeaderName.setCookie);
+
+      expect(raws.map(String.fromCharCodes), ['a=1', 'b=2']);
+      expect(raws.first.buffer, store.bytes.buffer);
+    });
+
+    test('when rawValues is read twice, then the same list comes back.', () {
+      expect(
+        store.rawValues(HeaderName.setCookie),
+        same(store.rawValues(HeaderName.setCookie)),
+      );
+    });
+
+    test('when rawValues is read for two names, '
+        'then each name gets its own values.', () {
+      final custom = store.rawValues(HeaderName.lookup('x-custom'));
+      final type = store.rawValues(HeaderName.contentType);
+
+      expect(custom.map(String.fromCharCodes), ['one']);
+      expect(type.map(String.fromCharCodes), ['text/plain']);
+    });
+
+    test('when rawValues is read for an absent name, then it is empty.', () {
+      expect(store.rawValues(HeaderName.accept), isEmpty);
     });
 
     test('when values is read twice, then the same list comes back', () {
