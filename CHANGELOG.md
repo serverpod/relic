@@ -1,3 +1,6 @@
+## 2.1.0-rc.2
+- perf: Less work per request in `relic_core` and `relic_headers`: a string body is encoded four ASCII characters at a time, `Cache-Control` through a byte buffer, the raw values of a header are kept per field with no map, and the values `Headers.transform` decoded carry over to the `Headers` it returns
+
 ## 2.1.0-rc.1
 - feat: `WebSocketUpgrade.compression` turns on permessage-deflate (RFC 7692) for a WebSocket, within the bounds of a `WebSocketCompression`: the windows, context takeover, the level and the size under which a message goes out as is
   - A WebSocket is compressed only when its upgrade asks for it, on every adapter. `relic_io` used to accept a client's offer with the defaults of `dart:io`. Pass `compression: WebSocketCompression.defaults` to keep doing so

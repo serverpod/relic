@@ -1,3 +1,8 @@
+## 2.1.0-rc.2
+- perf: Built on the `relic_core` and `relic_headers` of 2.1.0-rc.2,
+  which encode a string body and `Cache-Control` with less work and keep
+  the raw values of a request header per field
+
 ## 2.1.0-rc.1
 - feat: A WebSocket whose upgrade asks for it with
   `WebSocketUpgrade.compression` is compressed with permessage-deflate
