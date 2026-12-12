@@ -107,6 +107,52 @@ void main() {
       expect(ipAddress.toString(), equals(expectedString));
     });
 
+    group('IPv4-embedded IPv6 addresses', () {
+      test('Given an IPv4-mapped address, '
+          'when parsed, '
+          'then the last four bytes are the IPv4 octets', () {
+        final address = IPAddress.parse('::ffff:192.0.2.128');
+
+        expect(address, isA<IPv6Address>());
+        expect(address.bytes, [
+          0, 0, 0, 0, 0, 0, 0, 0, //
+          0, 0, 0xff, 0xff, 192, 0, 2, 128,
+        ]);
+      });
+
+      test('Given six hextets and an IPv4 address, '
+          'when parsed, '
+          'then the IPv4 address occupies two hextets', () {
+        final address = IPAddress.parse('2001:db8:1:2:3:4:192.0.2.128');
+
+        expect(address.toString(), '2001:db8:1:2:3:4:c000:280');
+      });
+
+      test('Given a compressed address with a CIDR prefix, '
+          'when parsed, '
+          'then the prefix and expanded address are preserved', () {
+        final address = IPAddress.parse('64:ff9b::192.0.2.128/96');
+
+        expect(address.toString(), '64:ff9b::c000:280/96');
+      });
+
+      for (final invalid in [
+        '::ffff:192.0.2.256',
+        '::ffff:192.0.2',
+        '::ffff:192.0.2.+1',
+        '::192.0.2.128:1',
+        '1:2:3:4:5:192.0.2.128',
+        '1:2:3:4:5:6::192.0.2.128',
+        '2001::db8::192.0.2.128',
+      ]) {
+        test('Given "$invalid", '
+            'when parsed, '
+            'then FormatException is thrown', () {
+          expect(() => IPAddress.parse(invalid), throwsFormatException);
+        });
+      }
+    });
+
     test('Given an IPv6 string with more than one "::", '
         'when parsed, '
         'then FormatException is thrown', () {
