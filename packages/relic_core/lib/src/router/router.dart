@@ -11,14 +11,25 @@ part 'relic_app.dart';
 
 /// A wrapper around a fixed-length list used for mapping between method and value
 /// for each registered path.
-extension type _RouterEntry<T extends Object>._(List<T?> _routeByVerb)
-    implements Iterable<T?> {
-  _RouterEntry()
-    : _routeByVerb = List<T?>.filled(
-        Method.values.length,
-        null,
-        growable: false,
-      );
+final class _RouterEntry<T extends Object> {
+  List<T?> _routeByVerb;
+  final T Function(T)? _map;
+
+  _RouterEntry(Method method, T route)
+    : _routeByVerb = List<T?>.filled(Method.values.length, null)
+        ..[method.index] = route,
+      _map = null;
+
+  _RouterEntry._(this._routeByVerb, this._map);
+
+  // Share the method table and defer middleware until a route is selected.
+  _RouterEntry<T> mapped(T Function(T) outer) {
+    final inner = _map;
+    return _RouterEntry._(
+      _routeByVerb,
+      inner == null ? outer : (route) => outer(inner(route)),
+    );
+  }
 
   @pragma('vm:prefer-inline')
   void add(
@@ -30,7 +41,8 @@ extension type _RouterEntry<T extends Object>._(List<T?> _routeByVerb)
     if (_routeByVerb[idx] != null) {
       throw ArgumentError('"$method" already registered for "$normalizedPath"');
     }
-    _routeByVerb[idx] = route;
+    // Keep the method table of earlier mapped matches intact.
+    _routeByVerb = List<T?>.of(_routeByVerb, growable: false)..[idx] = route;
   }
 
   /// The route registered for [method], without fallback.
@@ -52,10 +64,6 @@ extension type _RouterEntry<T extends Object>._(List<T?> _routeByVerb)
   /// The methods [match] finds a route for.
   Set<Method> get allowed =>
       Method.values.where((method) => match(method) != null).toSet();
-}
-
-extension<T extends Object> on _RouterEntry<T>? {
-  _RouterEntry<T> get orNew => this ?? _RouterEntry<T>();
 }
 
 /// Interface for objects that can be injected in others. This allows
@@ -103,15 +111,17 @@ final class Router<T extends Object> {
     final normalizedPath = NormalizedPath(path); // Normalize upfront
     _allRoutes.addOrUpdateInPlace(
       normalizedPath,
-      (r) => (r.orNew)..add(method, normalizedPath, route),
+      (entry) => entry == null
+          ? _RouterEntry(method, route)
+          : (entry..add(method, normalizedPath, route)),
     );
   }
 
   /// Adds a middleware function to the router.
   ///
   /// The [path] defines the route pattern. Segments starting with `:` (e.g.,
-  /// `:id`) are treated as parameters. The [map] function transforms matched route
-  /// values during lookup, without modifying the stored routes.
+  /// `:id`) are treated as parameters. The [map] function transforms only the
+  /// route selected for the requested method, without modifying stored routes.
   ///
   /// Example (apply logging middleware to all routes under `/api`):
   /// ```dart
@@ -129,12 +139,7 @@ final class Router<T extends Object> {
   ///   ..use('/admin', authMiddleware());
   /// ```
   void use(String path, T Function(T) map) {
-    _allRoutes.use(
-      NormalizedPath(path),
-      (r) => _RouterEntry._(
-        List.of(r.map((v) => v == null ? null : map(v)), growable: false),
-      ),
-    );
+    _allRoutes.use(NormalizedPath(path), (entry) => entry.mapped(map));
   }
 
   /// Attaches a sub-router to this router at the specified [path].
@@ -188,7 +193,7 @@ final class Router<T extends Object> {
     final route = match.value.match(method);
     if (route == null) return MethodMiss(match.value.allowed);
 
-    return RouterMatch._(match, method, route);
+    return RouterMatch._(match, method, match.value._map?.call(route) ?? route);
   }
 
   /// Looks up a route for the [Uri] of a request.
