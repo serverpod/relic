@@ -176,7 +176,7 @@ void main() {
       );
     });
 
-    group('Given quoted values,', skip: 'Quoted values are not handled correctly yet', () {
+    group('Given quoted values,', () {
       test('when parsing \'host="example.com, inc."\', '
           'then host is parsed as "example.com, inc."', () {
         const headerValue = 'host="example.com, inc."';
@@ -203,33 +203,72 @@ void main() {
         );
       });
 
+      test('when parsing commas inside and outside quotes, '
+          'then only the unquoted comma separates elements.', () {
+        const value = 'for="user,group", host=example.com';
+
+        final parsed = ForwardedHeader.parse([value]);
+
+        expect(parsed.elements, [
+          ForwardedElement(
+            forwardedFor: const ForwardedIdentifier('user,group'),
+          ),
+          ForwardedElement(host: 'example.com'),
+        ]);
+      });
+
       test(
-        'when parsing \'param1="val1"; param2="val2,still_val2"; param3="val3"\', '
-        'then param2 is currently split if simple split is used after unquoting for params (KNOWN LIMITATION).',
+        'when parsing the same element on two lines, '
+        'then quoted delimiters and the IPv6 port survive deduplication.',
         () {
-          const headerValueForElementSplit =
-              'for="user,group", host=example.com';
+          const value = 'for="[2001:db8:cafe::17]:4711";desc="semi;colon"';
 
-          final parsed = ForwardedHeader.parse([headerValueForElementSplit]);
+          final parsed = ForwardedHeader.parse([value, value]);
 
-          // Assert for element split (this demonstrates the current simplified behavior)
-          // String.split(',') on 'for="user,group", host=example.com' yields:
-          // 1. 'for="user' --> ForwardedElement(forwardedFor: ForwardedNode('user'))
-          // 2. 'group"'   --> ForwardedElement() (empty, as 'group"' is not a valid pair)
-          // 3. ' host=example.com' --> ForwardedElement(host: 'example.com')
-          // This is because splitTrimAndFilterUnique (which relies on String.split(',')) is not quote-aware.
-          expect(parsed.elements, hasLength(1));
-          final element = parsed.elements[0];
-          expect(element.forwardedFor, const ForwardedIdentifier('user,group'));
-          expect(element.host, 'example.com');
-          expect(element.by, isNull);
-          expect(element.proto, isNull);
-          expect(element.extensions, isNull);
+          final element = parsed.elements.single;
+          expect(
+            element.forwardedFor,
+            const ForwardedIdentifier('[2001:db8:cafe::17]', '4711'),
+          );
+          expect(element.extensions, containsPair('desc', 'semi;colon'));
         },
       );
+
+      test('when a value contains an equals sign, '
+          'then only the quoted form is accepted.', () {
+        const value = 'ext="a=b";bad=a=b;other=x"a=b";proto=https';
+
+        final parsed = ForwardedHeader.parse([value]);
+
+        expect(parsed.elements.single.extensions, {'ext': 'a=b'});
+        expect(parsed.elements.single.proto, 'https');
+      });
+
+      test('when parsing an escaped quote followed by delimiters, '
+          'then the entire extension value round-trips.', () {
+        const value = r'ext="a\",b;c=d\\e";proto=https';
+
+        final parsed = ForwardedHeader.parse([value]);
+
+        expect(
+          parsed.elements.single.extensions,
+          containsPair('ext', r'a",b;c=d\e'),
+        );
+        expect(parsed.elements.single.proto, 'https');
+        expect(ForwardedHeader.parse(parsed.toStrings()), parsed);
+      });
     });
 
     group('Error Handling and Edge Cases,', () {
+      test('Given an unterminated quoted value, '
+          'when parsing, '
+          'then a FormatException is thrown.', () {
+        expect(
+          () => ForwardedHeader.parse(['for=client;ext="a,b']),
+          throwsFormatException,
+        );
+      });
+
       test('Given completely empty header values, '
           'when parsing, '
           'then FormatException is thrown by ForwardedHeader.parse.', () {

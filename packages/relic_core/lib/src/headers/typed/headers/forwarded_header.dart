@@ -4,7 +4,11 @@ import 'package:collection/collection.dart';
 import 'package:http_parser/http_parser.dart';
 import '../../../../relic_core.dart';
 import '../primitives/byte_fields.dart';
-import '../primitives/byte_scanner.dart' show latin1Bytes;
+import '../primitives/byte_scanner.dart';
+
+const int _comma = 0x2C;
+const int _semicolon = 0x3B;
+const int _equals = 0x3D;
 
 // RFC 7230: HTTP/1.1 Message Syntax
 // token = 1*tchar
@@ -13,24 +17,6 @@ import '../primitives/byte_scanner.dart' show latin1Bytes;
 //         DIGIT / ALPHA
 final _isTokenRegExp = RegExp(r"^[a-zA-Z0-9!#$%&'*+-.^_`|~]+$");
 bool _isToken(String s) => _isTokenRegExp.hasMatch(s);
-
-/// The text of [value], a trimmed parameter value, with the quotes of a
-/// quoted-string removed and `\\` and `\"` unescaped.
-///
-/// A minimal unescaper: quoted-pair = "\" ( DQUOTE / "\" ). A full one
-/// handles every qdtext and quoted-pair.
-String _unquote(Uint8List value) {
-  if (value.length >= 2 &&
-      value[0] == 0x22 &&
-      value[value.length - 1] == 0x22) {
-    return textOf(
-      value,
-      1,
-      value.length - 1,
-    ).replaceAll(r'\\', r'\').replaceAll(r'\"', '"');
-  }
-  return textOf(value);
-}
 
 String _quote(String rawValue) {
   // If rawValue is not a valid token, it must be a quoted-string.
@@ -200,6 +186,9 @@ final class ForwardedHeader {
     : assert(elements.isNotEmpty),
       elements = List.unmodifiable(elements);
 
+  /// Parses the header fields in order. Commas, semicolons and equals signs
+  /// inside quoted strings are part of the value. Malformed quoted strings
+  /// throw a [FormatException].
   factory ForwardedHeader.parse(Iterable<String> values) =>
       _parseFields([for (final value in values) latin1Bytes(value)]);
 
@@ -207,12 +196,16 @@ final class ForwardedHeader {
   const ForwardedHeader._(this.elements);
 
   /// [parse] over the wire bytes of every field.
-  ///
-  /// Elements split on commas, their pairs on `;`, which fails for a
-  /// quoted-string containing the delimiter, see
-  /// https://github.com/serverpod/relic/issues/102.
   static ForwardedHeader _parseFields(List<Uint8List> fields) {
-    final elements = splitFieldsUnique(fields);
+    final elements = <ByteScanner>[];
+    for (final field in fields) {
+      for (final element in ByteScanner(field).splitTopLevel(_comma)) {
+        if (element.source.isEmpty) continue;
+        if (!elements.any((e) => bytesEqual(e.source, element.source))) {
+          elements.add(element);
+        }
+      }
+    }
     if (elements.isEmpty) {
       throw const FormatException('Value cannot be empty');
     }
@@ -223,24 +216,20 @@ final class ForwardedHeader {
       String? hostStr;
       String? protoStr;
       final extensionsMap = <String, String>{};
-      var pairStart = 0;
-      while (pairStart <= element.length) {
-        var pairEnd = indexOfByte(element, 0x3B, pairStart);
-        final next = pairEnd < 0 ? element.length + 1 : pairEnd + 1;
-        if (pairEnd < 0) pairEnd = element.length;
-        // A pair is `token "=" value` with exactly one `=` and something
-        // on both sides of it.
-        final eq = indexOfByte(element, 0x3D, pairStart, pairEnd);
-        if (eq < 0 ||
-            eq == pairStart ||
-            eq + 1 == pairEnd ||
-            indexOfByte(element, 0x3D, eq + 1, pairEnd) >= 0) {
-          pairStart = next;
+      for (final pair in element.splitTopLevel(_semicolon)) {
+        final eq = pair.indexOfTopLevel(_equals);
+        if (eq <= 0 || eq + 1 == pair.source.length) continue;
+        final key = lowerTextOf(trimmed(pair.source, 0, eq));
+        pair.position = eq + 1;
+        pair.skipOws();
+        final quoted = pair.tryReadQuotedString();
+        if (quoted != null) {
+          if (!pair.atEnd) continue;
+        } else if (indexOfByte(pair.source, _equals, pair.position) >= 0) {
+          // An unquoted value cannot contain another '='.
           continue;
         }
-        // Parameter names are case-insensitive.
-        final key = lowerTextOf(trimmed(element, pairStart, eq));
-        final value = _unquote(trimmed(element, eq + 1, pairEnd));
+        final value = quoted ?? pair.rest;
         switch (key) {
           case 'by':
             byNode = ForwardedIdentifier.parse(value);
@@ -253,7 +242,6 @@ final class ForwardedHeader {
           default:
             extensionsMap[key] = value;
         }
-        pairStart = next;
       }
       if (forNode != null ||
           byNode != null ||
