@@ -7,7 +7,8 @@ part of 'ip_address.dart';
 /// the longest run of consecutive zero hextets (RFC 5952).
 ///
 /// Can be created via [IPv6Address.fromHextets], [IPv6Address.fromSegments],
-/// or [IPAddress.parse] for automatic type detection.
+/// or [IPAddress.parse] for automatic type detection. The parser also accepts
+/// a dotted-decimal IPv4 address in the last 32 bits, as in `::ffff:192.0.2.128`.
 ///
 /// Example:
 /// ```dart
@@ -60,6 +61,11 @@ final class IPv6Address extends IPAddress {
   }
 
   static Uint8List _parseIPv6String(String address) {
+    // The SDK handles the mixed notation from RFC 4291 section 2.2.
+    if (address.contains('.')) {
+      return Uint8List.fromList(Uri.parseIPv6Address(address));
+    }
+
     // Handle :: expansion
     if (address.contains('::')) {
       final parts = address.split('::');
