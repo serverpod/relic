@@ -96,6 +96,57 @@ void main() {
     expect((router.lookup(Method.put, '/api') as RouterMatch<int>).value, 30);
   });
 
+  group('Given GET and POST routes with middleware at the same path', () {
+    late Router<int> router;
+    final mapped = <int>[];
+
+    setUp(() {
+      mapped.clear();
+      router = Router<int>()
+        ..get('/api', 1)
+        ..post('/api', 2)
+        ..use('/api', (value) {
+          mapped.add(value);
+          return value * 10;
+        });
+    });
+
+    test('when looking up POST, only the POST route is mapped', () {
+      final match = router.lookup(Method.post, '/api') as RouterMatch<int>;
+
+      expect(match.value, 20);
+      expect(match.registered, {Method.get, Method.post});
+      expect(mapped, [2]);
+    });
+
+    test('when HEAD falls back to GET, only the GET route is mapped', () {
+      final match = router.lookup(Method.head, '/api') as RouterMatch<int>;
+
+      expect(match.headFallback, isTrue);
+      expect(match.value, 10);
+      expect(mapped, [1]);
+    });
+
+    test('when a HEAD route is added, an earlier match keeps its fallback', () {
+      final earlier = router.lookup(Method.head, '/api') as RouterMatch<int>;
+
+      router.head('/api', 3);
+      final later = router.lookup(Method.head, '/api') as RouterMatch<int>;
+
+      expect(earlier.headFallback, isTrue);
+      expect(earlier.registered, {Method.get, Method.post});
+      expect(later.headFallback, isFalse);
+      expect(later.value, 30);
+    });
+
+    test('when the method is missing, no routes are mapped', () {
+      final miss = router.lookup(Method.put, '/api') as MethodMiss<int>;
+
+      expect(miss.allowed, {Method.get, Method.head, Method.post});
+      expect(mapped, isEmpty);
+    });
+  });
+
   test('Given two routers where one is attached to the other, '
       'when use is applied to the prefix on the parent, '
       'then only attached router routes are transformed', () {
