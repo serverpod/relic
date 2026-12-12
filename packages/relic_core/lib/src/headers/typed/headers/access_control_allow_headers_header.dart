@@ -12,12 +12,29 @@ import 'wildcard_list_header.dart';
 final class AccessControlAllowHeadersHeader extends WildcardListHeader<String> {
   static const codec = HeaderCodec.fields(_parseFields, _encode);
 
-  /// Constructs an instance allowing specific headers to be allowed.
+  /// Allows the named [headers], in order of first occurrence.
   ///
-  /// Header names are case-insensitive (RFC 9110 5.1), so they are
-  /// canonicalized to lowercase for case-insensitive equality and membership.
+  /// Names are trimmed, lowercased (RFC 9110 5.1) and deduplicated.
+  /// Throws [ArgumentError] if [headers] is empty or an entry is not a
+  /// valid header name or is `*`. Use [AccessControlAllowHeadersHeader.wildcard]
+  /// to allow all headers.
   AccessControlAllowHeadersHeader.headers(Iterable<String> headers)
-    : super(List.from(headers.map((h) => h.toLowerCase())));
+    : super(
+        {
+          for (final header in headers) _normalizeName(header),
+        }.toList(growable: false),
+      );
+
+  static String _normalizeName(String header) {
+    final name = header.trim();
+    if (name == '*') {
+      throw ArgumentError.value(header, 'headers', 'Use wildcard() for *');
+    }
+    if (!HeaderName.isToken(name)) {
+      throw ArgumentError.value(header, 'headers', 'Invalid header name');
+    }
+    return name.toLowerCase();
+  }
 
   /// Constructs an instance allowing all headers to be allowed (`*`).
   const AccessControlAllowHeadersHeader.wildcard() : super.wildcard();
