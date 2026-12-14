@@ -96,7 +96,7 @@ void main() {
     expect((router.lookup(Method.put, '/api') as RouterMatch<int>).value, 30);
   });
 
-  group('Given GET and POST routes with middleware at the same path', () {
+  group('Given GET and POST routes with middleware at the same path,', () {
     late Router<int> router;
     final mapped = <int>[];
 
@@ -111,7 +111,8 @@ void main() {
         });
     });
 
-    test('when looking up POST, only the POST route is mapped', () {
+    test('when looking up POST, '
+        'then only the POST route is mapped.', () {
       final match = router.lookup(Method.post, '/api') as RouterMatch<int>;
 
       expect(match.value, 20);
@@ -119,7 +120,8 @@ void main() {
       expect(mapped, [2]);
     });
 
-    test('when HEAD falls back to GET, only the GET route is mapped', () {
+    test('when looking up HEAD, '
+        'then only the GET route is mapped.', () {
       final match = router.lookup(Method.head, '/api') as RouterMatch<int>;
 
       expect(match.headFallback, isTrue);
@@ -127,7 +129,8 @@ void main() {
       expect(mapped, [1]);
     });
 
-    test('when the method is missing, no routes are mapped', () {
+    test('when looking up a method with no route, '
+        'then no route is mapped.', () {
       final miss = router.lookup(Method.put, '/api') as MethodMiss<int>;
 
       expect(miss.allowed, {Method.get, Method.head, Method.post});
