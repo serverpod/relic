@@ -19,6 +19,9 @@ part of 'ip_address.dart';
 final class IPv6Address extends IPAddress {
   IPv6Address._(super.bytes, {super.prefixLength}) : super._();
 
+  // int.parse also takes a sign and surrounding whitespace.
+  static final _hextet = RegExp(r'^[0-9a-fA-F]{1,4}$');
+
   /// Create IPv6 from string
   factory IPv6Address._parse(String address) {
     final bytes = _parseIPv6String(address);
@@ -110,15 +113,11 @@ final class IPv6Address extends IPAddress {
 
     for (int i = 0; i < 8; i++) {
       final segment = segments[i];
-      if (segment.length > 4) {
+      if (!_hextet.hasMatch(segment)) {
         throw FormatException('Invalid IPv6 segment: $segment');
       }
 
-      final value = int.tryParse(segment, radix: 16);
-      if (value == null || value < 0 || value > 0xFFFF) {
-        throw FormatException('Invalid IPv6 segment: $segment');
-      }
-
+      final value = int.parse(segment, radix: 16);
       bytes[i * 2] = (value >> 8) & 0xFF;
       bytes[i * 2 + 1] = value & 0xFF;
     }

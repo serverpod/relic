@@ -107,6 +107,17 @@ void main() {
       expect(ipAddress.toString(), equals(expectedString));
     });
 
+    for (final segment in ['+1', '-0', ' 1']) {
+      test('Given an IPv6 string with the segment "$segment", '
+          'when parsed, '
+          'then FormatException is thrown.', () {
+        expect(
+          () => IPAddress.parse('2001:db8::$segment'),
+          throwsFormatException,
+        );
+      });
+    }
+
     group('IPv4-embedded IPv6 addresses', () {
       test('Given an IPv4-mapped address, '
           'when parsed, '
