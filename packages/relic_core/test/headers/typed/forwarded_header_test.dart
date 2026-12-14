@@ -176,6 +176,28 @@ void main() {
       );
     });
 
+    group('Given a forwarded-element that repeats,', () {
+      const hop1 = ForwardedIdentifier('hop1');
+      const hop2 = ForwardedIdentifier('hop2');
+
+      test('when parsing it from one header line, '
+          'then every occurrence is kept in order.', () {
+        final parsed = ForwardedHeader.parse(['for=hop1, for=hop2, for=hop1']);
+
+        expect(parsed.elements.map((e) => e.forwardedFor), [hop1, hop2, hop1]);
+      });
+
+      test('when parsing it from several header lines, '
+          'then every occurrence is kept in order.', () {
+        final parsed = ForwardedHeader.parse([
+          'for=hop1, for=hop2',
+          'for=hop1',
+        ]);
+
+        expect(parsed.elements.map((e) => e.forwardedFor), [hop1, hop2, hop1]);
+      });
+    });
+
     group('Given quoted values,', () {
       test('when parsing \'host="example.com, inc."\', '
           'then host is parsed as "example.com, inc."', () {
@@ -219,18 +241,20 @@ void main() {
 
       test(
         'when parsing the same element on two lines, '
-        'then quoted delimiters and the IPv6 port survive deduplication.',
+        'then both are kept with quoted delimiters and the IPv6 port intact.',
         () {
           const value = 'for="[2001:db8:cafe::17]:4711";desc="semi;colon"';
 
           final parsed = ForwardedHeader.parse([value, value]);
 
-          final element = parsed.elements.single;
-          expect(
-            element.forwardedFor,
-            const ForwardedIdentifier('[2001:db8:cafe::17]', '4711'),
+          final element = ForwardedElement(
+            forwardedFor: const ForwardedIdentifier(
+              '[2001:db8:cafe::17]',
+              '4711',
+            ),
+            extensions: {'desc': 'semi;colon'},
           );
-          expect(element.extensions, containsPair('desc', 'semi;colon'));
+          expect(parsed.elements, [element, element]);
         },
       );
 
