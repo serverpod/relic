@@ -71,6 +71,14 @@ void main() {
         throwsA(isA<FormatException>()),
       );
     });
+
+    for (final octet in ['+1', '0x1', '010', ' 1', '']) {
+      test('Given an IPv4 string with the octet "$octet", '
+          'when parsed, '
+          'then FormatException is thrown.', () {
+        expect(() => IPAddress.parse('192.0.2.$octet'), throwsFormatException);
+      });
+    }
   });
 
   group('Factory IPv4Address.fromOctets()', () {

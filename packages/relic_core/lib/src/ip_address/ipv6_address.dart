@@ -7,7 +7,8 @@ part of 'ip_address.dart';
 /// the longest run of consecutive zero hextets (RFC 5952).
 ///
 /// Can be created via [IPv6Address.fromHextets], [IPv6Address.fromSegments],
-/// or [IPAddress.parse] for automatic type detection.
+/// or [IPAddress.parse] for automatic type detection. The parser also accepts
+/// a dotted-decimal IPv4 address in the last 32 bits, as in `::ffff:192.0.2.128`.
 ///
 /// Example:
 /// ```dart
@@ -17,6 +18,9 @@ part of 'ip_address.dart';
 /// ```
 final class IPv6Address extends IPAddress {
   IPv6Address._(super.bytes, {super.prefixLength}) : super._();
+
+  // int.parse also takes a sign and surrounding whitespace.
+  static final _hextet = RegExp(r'^[0-9a-fA-F]{1,4}$');
 
   /// Create IPv6 from string
   factory IPv6Address._parse(String address) {
@@ -60,6 +64,8 @@ final class IPv6Address extends IPAddress {
   }
 
   static Uint8List _parseIPv6String(String address) {
+    if (address.contains('.')) address = _ipv4TailToHextets(address);
+
     // Handle :: expansion
     if (address.contains('::')) {
       final parts = address.split('::');
@@ -92,20 +98,26 @@ final class IPv6Address extends IPAddress {
     return _segmentsToBytes(parts);
   }
 
+  /// [address] with its dotted IPv4 tail as two hextets (RFC 4291 2.2).
+  static String _ipv4TailToHextets(String address) {
+    final tail = address.lastIndexOf(':') + 1;
+    final hextets = IPv4Address._parse(
+      address.substring(tail),
+    ).bytes.toUint16ListFromBigEndian();
+    return address.substring(0, tail) +
+        hextets.map((h) => h.toRadixString(16)).join(':');
+  }
+
   static Uint8List _segmentsToBytes(List<String> segments) {
     final bytes = Uint8List(16);
 
     for (int i = 0; i < 8; i++) {
       final segment = segments[i];
-      if (segment.length > 4) {
+      if (!_hextet.hasMatch(segment)) {
         throw FormatException('Invalid IPv6 segment: $segment');
       }
 
-      final value = int.tryParse(segment, radix: 16);
-      if (value == null || value < 0 || value > 0xFFFF) {
-        throw FormatException('Invalid IPv6 segment: $segment');
-      }
-
+      final value = int.parse(segment, radix: 16);
       bytes[i * 2] = (value >> 8) & 0xFF;
       bytes[i * 2 + 1] = value & 0xFF;
     }
