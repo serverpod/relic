@@ -187,17 +187,14 @@ final class ForwardedHeader {
   /// Takes [elements], a list the parser built, as its own.
   const ForwardedHeader._(this.elements);
 
-  /// [parse] over the wire bytes of every field.
+  /// [parse] over the wire bytes of every field. A proxy may appear on the
+  /// path more than once, so every element is kept.
   static ForwardedHeader _parseFields(List<Uint8List> fields) {
-    final elements = <ByteScanner>[];
-    for (final field in fields) {
-      for (final element in ByteScanner(field).splitTopLevel(_comma)) {
-        if (element.source.isEmpty) continue;
-        if (!elements.any((e) => bytesEqual(e.source, element.source))) {
-          elements.add(element);
-        }
-      }
-    }
+    final elements = [
+      for (final field in fields)
+        for (final element in ByteScanner(field).splitTopLevel(_comma))
+          if (element.source.isNotEmpty) element,
+    ];
     if (elements.isEmpty) {
       throw const FormatException('Value cannot be empty');
     }
