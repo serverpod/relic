@@ -163,11 +163,36 @@ List<Uint8List> splitFieldsQuoted(List<Uint8List> fields) {
   return elements;
 }
 
+/// [splitFieldsUnique] on the commas between entity-tags.
+///
+/// A backslash in an entity-tag is an ordinary character (RFC 9110 8.8.3),
+/// so the next `"` always ends it.
+List<Uint8List> splitEntityTags(List<Uint8List> fields) {
+  final elements = <Uint8List>[];
+  for (final field in fields) {
+    _splitInto(field, 0x2C, elements, entityTags: true);
+  }
+  return elements;
+}
+
+/// The offset of the first [byte] in `bytes[start..end)` outside any
+/// entity-tag, or -1.
+int _indexOutsideTags(Uint8List bytes, int byte, int start, int end) {
+  var inTag = false;
+  for (var i = start; i < end; i++) {
+    final c = bytes[i];
+    if (c == 0x22) inTag = !inTag;
+    if (c == byte && !inTag) return i;
+  }
+  return -1;
+}
+
 void _splitInto(
   Uint8List bytes,
   int separator,
   List<Uint8List> elements, {
   bool unique = true,
+  bool entityTags = false,
 }) {
   final length = bytes.length;
   // One buffer read per field: `sublistView` reads it per element, and
@@ -176,7 +201,9 @@ void _splitInto(
   final base = bytes.offsetInBytes;
   var start = 0;
   while (start <= length) {
-    var end = indexOfByte(bytes, separator, start, length);
+    var end = entityTags
+        ? _indexOutsideTags(bytes, separator, start, length)
+        : indexOfByte(bytes, separator, start, length);
     final next = end < 0 ? length + 1 : end + 1;
     if (end < 0) end = length;
     final s = trimStart(bytes, start, end);
