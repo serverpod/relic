@@ -61,10 +61,7 @@ final class IPv6Address extends IPAddress {
   }
 
   static Uint8List _parseIPv6String(String address) {
-    // The SDK handles the mixed notation from RFC 4291 section 2.2.
-    if (address.contains('.')) {
-      return Uint8List.fromList(Uri.parseIPv6Address(address));
-    }
+    if (address.contains('.')) address = _ipv4TailToHextets(address);
 
     // Handle :: expansion
     if (address.contains('::')) {
@@ -96,6 +93,16 @@ final class IPv6Address extends IPAddress {
     }
 
     return _segmentsToBytes(parts);
+  }
+
+  /// [address] with its dotted IPv4 tail as two hextets (RFC 4291 2.2).
+  static String _ipv4TailToHextets(String address) {
+    final tail = address.lastIndexOf(':') + 1;
+    final hextets = IPv4Address._parse(
+      address.substring(tail),
+    ).bytes.toUint16ListFromBigEndian();
+    return address.substring(0, tail) +
+        hextets.map((h) => h.toRadixString(16)).join(':');
   }
 
   static Uint8List _segmentsToBytes(List<String> segments) {
