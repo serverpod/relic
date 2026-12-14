@@ -1,3 +1,6 @@
+## 2.1.0-rc.3
+- Built on `relic_core` 2.1.0-rc.3
+
 ## 2.1.0-rc.2
 - perf: Built on the `relic_core` and `relic_headers` of 2.1.0-rc.2,
   which encode a string body and `Cache-Control` with less work and keep

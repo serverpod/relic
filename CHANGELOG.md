@@ -1,3 +1,13 @@
+## 2.1.0-rc.3
+- fix: `ForwardedHeader` keeps a `Forwarded` element that repeats. The parser dropped it, so a client that sent the element its proxy would add could change which hop came last
+- fix: A delimiter inside a quoted string does not split a `Forwarded`, `Accept`, `TE` or `Cache-Control` value. `private="a, no-store, b"` used to turn on `no-store`
+  - An unterminated quoted string in `Forwarded`, `Accept` or `TE` is a `FormatException`
+  - `ForwardedHeader` quotes a value that holds a comma when it is encoded
+- fix: `If-Match` and `If-None-Match` take an ETag that contains a comma. Reading one used to end in a 400
+- fix: `IPAddress.parse` reads an IPv6 address with a dotted IPv4 tail, as in `::ffff:192.0.2.128`
+  - An IPv4 octet with a sign, a `0x` prefix, a leading zero or whitespace is a `FormatException`, as is an IPv6 segment with a sign or whitespace. `192.168.010.1` used to parse as `192.168.10.1`
+- perf: A route lookup applies the functions given to `Router.use` only to the route it selects, not to the route of every method at the path
+
 ## 2.1.0-rc.2
 - perf: Less work per request in `relic_core` and `relic_headers`: a string body is encoded four ASCII characters at a time, `Cache-Control` through a byte buffer, the raw values of a header are kept per field with no map, and the values `Headers.transform` decoded carry over to the `Headers` it returns
 
