@@ -66,12 +66,13 @@ class WildcardListHeader<T> {
   /// Parses the wire bytes of every field: the comma-separated elements
   /// across [fields], trimmed, dropped when empty and kept once each, as
   /// [parseElement] reads them. One element that is `*` is the wildcard,
-  /// and `*` beside a value is an error.
+  /// and `*` beside a value is an error. [split] finds the elements.
   factory WildcardListHeader.parseFields(
     List<Uint8List> fields,
-    T Function(Uint8List element) parseElement,
-  ) {
-    final elements = splitFieldsUnique(fields);
+    T Function(Uint8List element) parseElement, {
+    List<Uint8List> Function(List<Uint8List> fields) split = splitFieldsUnique,
+  }) {
+    final elements = split(fields);
     if (elements.isEmpty) {
       throw const FormatException('Value cannot be empty');
     }

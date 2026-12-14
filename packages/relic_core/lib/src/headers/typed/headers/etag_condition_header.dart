@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import '../../../../relic_core.dart';
+import '../primitives/byte_fields.dart' show splitEntityTags;
 import '../primitives/byte_scanner.dart' show latin1Bytes;
 import 'etag_header.dart' show ETagHeaderInternal;
 import 'wildcard_list_header.dart';
@@ -40,6 +41,7 @@ final class IfMatchHeader extends ETagConditionHeader {
     final parsed = WildcardListHeader.parseFields(
       fields,
       ETagHeaderInternal.parseElement,
+      split: splitEntityTags,
     );
     if (parsed.isWildcard) return const IfMatchHeader.wildcard();
     return IfMatchHeader._owned(parsed.values);
@@ -75,6 +77,7 @@ final class IfNoneMatchHeader extends ETagConditionHeader {
     final parsed = WildcardListHeader.parseFields(
       fields,
       ETagHeaderInternal.parseElement,
+      split: splitEntityTags,
     );
     if (parsed.isWildcard) return const IfNoneMatchHeader.wildcard();
     return IfNoneMatchHeader._owned(parsed.values);
