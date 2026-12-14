@@ -12,7 +12,7 @@ part 'relic_app.dart';
 /// A wrapper around a fixed-length list used for mapping between method and value
 /// for each registered path.
 final class _RouterEntry<T extends Object> {
-  List<T?> _routeByVerb;
+  final List<T?> _routeByVerb;
   final T Function(T)? _map;
 
   _RouterEntry(Method method, T route)
@@ -41,8 +41,7 @@ final class _RouterEntry<T extends Object> {
     if (_routeByVerb[idx] != null) {
       throw ArgumentError('"$method" already registered for "$normalizedPath"');
     }
-    // Keep the method table of earlier mapped matches intact.
-    _routeByVerb = List<T?>.of(_routeByVerb, growable: false)..[idx] = route;
+    _routeByVerb[idx] = route;
   }
 
   /// The route registered for [method], without fallback.

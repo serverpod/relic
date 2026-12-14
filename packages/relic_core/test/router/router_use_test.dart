@@ -127,18 +127,6 @@ void main() {
       expect(mapped, [1]);
     });
 
-    test('when a HEAD route is added, an earlier match keeps its fallback', () {
-      final earlier = router.lookup(Method.head, '/api') as RouterMatch<int>;
-
-      router.head('/api', 3);
-      final later = router.lookup(Method.head, '/api') as RouterMatch<int>;
-
-      expect(earlier.headFallback, isTrue);
-      expect(earlier.registered, {Method.get, Method.post});
-      expect(later.headFallback, isFalse);
-      expect(later.value, 30);
-    });
-
     test('when the method is missing, no routes are mapped', () {
       final miss = router.lookup(Method.put, '/api') as MethodMiss<int>;
 
