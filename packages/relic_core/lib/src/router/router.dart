@@ -15,9 +15,12 @@ final class _RouterEntry<T extends Object> {
   final List<T?> _routeByVerb;
   final T Function(T)? _map;
 
-  _RouterEntry(Method method, T route)
-    : _routeByVerb = List<T?>.filled(Method.values.length, null)
-        ..[method.index] = route,
+  _RouterEntry()
+    : _routeByVerb = List<T?>.filled(
+        Method.values.length,
+        null,
+        growable: false,
+      ),
       _map = null;
 
   _RouterEntry._(this._routeByVerb, this._map);
@@ -65,6 +68,10 @@ final class _RouterEntry<T extends Object> {
       Method.values.where((method) => match(method) != null).toSet();
 }
 
+extension<T extends Object> on _RouterEntry<T>? {
+  _RouterEntry<T> get orNew => this ?? _RouterEntry<T>();
+}
+
 /// Interface for objects that can be injected in others. This allows
 /// an object to delegate setup to another object.
 ///
@@ -110,9 +117,7 @@ final class Router<T extends Object> {
     final normalizedPath = NormalizedPath(path); // Normalize upfront
     _allRoutes.addOrUpdateInPlace(
       normalizedPath,
-      (entry) => entry == null
-          ? _RouterEntry(method, route)
-          : (entry..add(method, normalizedPath, route)),
+      (r) => (r.orNew)..add(method, normalizedPath, route),
     );
   }
 
