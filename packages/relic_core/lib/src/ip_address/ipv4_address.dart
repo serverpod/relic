@@ -15,6 +15,10 @@ part of 'ip_address.dart';
 final class IPv4Address extends IPAddress {
   IPv4Address._(super.bytes, {super.prefixLength}) : super._();
 
+  // int.parse also takes a sign, a 0x prefix and surrounding whitespace. Some
+  // parsers read a leading zero as octal, so it is ambiguous.
+  static final _octet = RegExp(r'^(0|[1-9][0-9]{0,2})$');
+
   /// Create IPv4 from string
   factory IPv4Address._parse(String address) {
     final parts = address.split('.');
@@ -24,8 +28,8 @@ final class IPv4Address extends IPAddress {
 
     final bytes = Uint8List(4);
     for (int i = 0; i < 4; i++) {
-      final octet = int.tryParse(parts[i]);
-      if (octet == null || octet < 0 || octet > 255) {
+      final octet = _octet.hasMatch(parts[i]) ? int.parse(parts[i]) : null;
+      if (octet == null || octet > 255) {
         throw FormatException('Invalid IPv4 octet: ${parts[i]}');
       }
       bytes[i] = octet;
