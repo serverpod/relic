@@ -32,7 +32,7 @@ final class AcceptHeader {
 
   /// The header from the wire bytes of its [fields].
   static AcceptHeader _parseFields(List<Uint8List> fields) {
-    final elements = splitFieldsUnique(fields);
+    final elements = splitFieldsQuoted(fields);
     if (elements.isEmpty) {
       throw const FormatException('Value cannot be empty');
     }
@@ -110,7 +110,9 @@ class MediaRange {
     return MediaRange(
       type,
       subtype,
-      quality: after < 0 ? null : qualityParameter(element, after + 1),
+      quality: after < 0
+          ? null
+          : qualityParameter(element, after + 1, quoted: true),
     );
   }
 

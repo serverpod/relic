@@ -9,6 +9,8 @@ import 'dart:typed_data';
 
 import 'package:relic_headers/relic_headers.dart' show HeaderName;
 
+import 'byte_scanner.dart';
+
 /// The text of `bytes[start..end)`.
 String textOf(Uint8List bytes, [int start = 0, int? end]) =>
     String.fromCharCodes(bytes, start, end ?? bytes.length);
@@ -141,6 +143,26 @@ List<Uint8List> splitFieldsUnique(
   return elements;
 }
 
+/// [splitFieldsUnique] on commas, where one inside a `quoted-string` (RFC
+/// 9110 5.6.4) stays in its element.
+///
+/// Throws a [FormatException] for a malformed `quoted-string`.
+List<Uint8List> splitFieldsQuoted(List<Uint8List> fields) {
+  if (fields.every((field) => indexOfByte(field, 0x22) < 0)) {
+    return splitFieldsUnique(fields);
+  }
+  final elements = <Uint8List>[];
+  for (final field in fields) {
+    for (final part in ByteScanner(field).splitTopLevel(0x2C)) {
+      final element = trimmed(part.source);
+      if (element.isEmpty) continue;
+      if (elements.any((other) => bytesEqual(other, element))) continue;
+      elements.add(element);
+    }
+  }
+  return elements;
+}
+
 void _splitInto(
   Uint8List bytes,
   int separator,
@@ -209,8 +231,11 @@ bool isWildcardElement(Uint8List element) =>
 ///
 /// The parameter name is matched without regard to case, with OWS allowed
 /// around `;` and `=`. The first parameter named `q` decides.
-double? qualityParameter(Uint8List element, int from) {
-  final start = _qualityStart(element, from);
+///
+/// With [quoted], a `;` inside a `quoted-string` is part of its parameter,
+/// and a malformed `quoted-string` throws a [FormatException].
+double? qualityParameter(Uint8List element, int from, {bool quoted = false}) {
+  final start = _qualityStart(element, from, quoted: quoted);
   if (start < 0) return null;
   final parsed = double.tryParse(
     textOf(element, start, _qualityEnd(element, start)),
@@ -242,10 +267,15 @@ int qualityMillis(Uint8List element, int from) {
 
 /// The offset where the value of the first `q` parameter in [element]
 /// from [from] on starts, or -1 when there is none.
-int _qualityStart(Uint8List element, int from) {
+int _qualityStart(Uint8List element, int from, {bool quoted = false}) {
   final end = element.length;
+  final scanner = quoted && indexOfByte(element, 0x22, from) >= 0
+      ? ByteScanner(element)
+      : null;
   while (from <= end) {
-    var partEnd = indexOfByte(element, 0x3B, from, end);
+    var partEnd = scanner == null
+        ? indexOfByte(element, 0x3B, from, end)
+        : (scanner..position = from).indexOfTopLevel(0x3B);
     final next = partEnd < 0 ? end + 1 : partEnd + 1;
     if (partEnd < 0) partEnd = end;
     final eq = indexOfByte(element, 0x3D, from, partEnd);

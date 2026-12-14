@@ -38,7 +38,7 @@ final class TEHeader {
   /// Per RFC 9110 12.4.2 the weight parameter is `q`, case-insensitive,
   /// with OWS allowed around the surrounding `;` and `=`.
   static TEHeader _parseFields(List<Uint8List> fields) {
-    final elements = splitFieldsUnique(fields);
+    final elements = splitFieldsQuoted(fields);
     if (elements.isEmpty) {
       throw const FormatException('Value cannot be empty');
     }
@@ -51,7 +51,10 @@ final class TEHeader {
         if (encoding.isEmpty) {
           throw const FormatException('Invalid encoding');
         }
-        return TeQuality(encoding, qualityParameter(element, semi + 1));
+        return TeQuality(
+          encoding,
+          qualityParameter(element, semi + 1, quoted: true),
+        );
       }, growable: false),
     );
   }
