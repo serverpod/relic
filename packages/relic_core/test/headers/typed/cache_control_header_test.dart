@@ -91,4 +91,32 @@ void main() {
 
     expect(short, ['private']);
   });
+
+  test('Given a Cache-Control value with a directive name in quotes, '
+      'when parsing it, '
+      'then only the directives outside the quotes apply.', () {
+    final header = CacheControlHeader.parse([
+      'private="a, no-store, b", max-age=60',
+    ]);
+
+    expect(Headers.cacheControl.encode(header), ['private, max-age=60']);
+  });
+
+  test('Given a Cache-Control value with field names in quotes, '
+      'when parsing it strictly, '
+      'then the field names are not read as directives.', () {
+    final header = CacheControlHeader.parseStrict([
+      'private="set-cookie, x-foo", max-age=60',
+    ]);
+
+    expect(Headers.cacheControl.encode(header), ['private, max-age=60']);
+  });
+
+  test('Given a Cache-Control value with an unterminated quoted string, '
+      'when parsing it, '
+      'then the other directives apply.', () {
+    final header = CacheControlHeader.parse(['max-age=60, private="a, b']);
+
+    expect(Headers.cacheControl.encode(header), ['private, max-age=60']);
+  });
 }

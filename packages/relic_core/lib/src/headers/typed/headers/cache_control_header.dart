@@ -171,6 +171,16 @@ final class CacheControlHeader {
         for (final value in values) latin1Bytes(value),
       ], strict: true);
 
+  /// The directives in [fields], split on every comma when a `quoted-string`
+  /// is malformed.
+  static List<Uint8List> _splitDirectives(List<Uint8List> fields) {
+    try {
+      return splitFieldsQuoted(fields);
+    } on FormatException {
+      return splitFieldsUnique(fields);
+    }
+  }
+
   /// [parse] over the wire bytes of every field.
   static CacheControlHeader _parseLenient(List<Uint8List> fields) =>
       CacheControlHeader._parseFields(fields, strict: false);
@@ -179,7 +189,7 @@ final class CacheControlHeader {
     List<Uint8List> fields, {
     required bool strict,
   }) {
-    final directives = splitFieldsUnique(fields);
+    final directives = _splitDirectives(fields);
 
     if (directives.isEmpty) {
       throw const FormatException('Directives cannot be empty');
