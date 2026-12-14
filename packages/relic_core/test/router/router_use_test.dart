@@ -96,6 +96,92 @@ void main() {
     expect((router.lookup(Method.put, '/api') as RouterMatch<int>).value, 30);
   });
 
+  group('Given GET and POST routes with middleware at the same path,', () {
+    late Router<int> router;
+    final mapped = <int>[];
+
+    setUp(() {
+      mapped.clear();
+      router = Router<int>()
+        ..get('/api', 1)
+        ..post('/api', 2)
+        ..use('/api', (value) {
+          mapped.add(value);
+          return value * 10;
+        });
+    });
+
+    test('when looking up POST, '
+        'then only the POST route is mapped.', () {
+      final match = router.lookup(Method.post, '/api') as RouterMatch<int>;
+
+      expect(match.value, 20);
+      expect(match.registered, {Method.get, Method.post});
+      expect(mapped, [2]);
+    });
+
+    test('when looking up HEAD, '
+        'then only the GET route is mapped.', () {
+      final match = router.lookup(Method.head, '/api') as RouterMatch<int>;
+
+      expect(match.headFallback, isTrue);
+      expect(match.value, 10);
+      expect(mapped, [1]);
+    });
+
+    test('when looking up a method with no route, '
+        'then no route is mapped.', () {
+      final miss = router.lookup(Method.put, '/api') as MethodMiss<int>;
+
+      expect(miss.allowed, {Method.get, Method.head, Method.post});
+      expect(mapped, isEmpty);
+    });
+  });
+
+  group(
+    'Given a route that has been looked up with middleware on its path,',
+    () {
+      late Router<String> router;
+
+      setUp(() {
+        router = Router<String>()
+          ..get('/a/b', 'route')
+          ..use('/a/b', (value) => 'first($value)')
+          ..lookup(Method.get, '/a/b');
+      });
+
+      test('when use is applied to a parent path, '
+          'then the next lookup applies both.', () {
+        router.use('/a', (value) => 'parent($value)');
+
+        final match = router.lookup(Method.get, '/a/b') as RouterMatch<String>;
+        expect(match.value, 'parent(first(route))');
+      });
+
+      test('when use is applied to its path again, '
+          'then the next lookup applies both.', () {
+        router.use('/a/b', (value) => 'second($value)');
+
+        final match = router.lookup(Method.get, '/a/b') as RouterMatch<String>;
+        expect(match.value, 'first(second(route))');
+      });
+    },
+  );
+
+  test('Given an attached sub-router with a route that has been looked up, '
+      'when use is applied to the sub-router, '
+      'then the next lookup applies it.', () {
+    final subRouter = Router<String>()..get('/b', 'route');
+    final router = Router<String>()
+      ..attach('/a', subRouter)
+      ..lookup(Method.get, '/a/b');
+
+    subRouter.use('/', (value) => 'sub($value)');
+
+    final match = router.lookup(Method.get, '/a/b') as RouterMatch<String>;
+    expect(match.value, 'sub(route)');
+  });
+
   test('Given two routers where one is attached to the other, '
       'when use is applied to the prefix on the parent, '
       'then only attached router routes are transformed', () {

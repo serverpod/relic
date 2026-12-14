@@ -11,14 +11,28 @@ part 'relic_app.dart';
 
 /// A wrapper around a fixed-length list used for mapping between method and value
 /// for each registered path.
-extension type _RouterEntry<T extends Object>._(List<T?> _routeByVerb)
-    implements Iterable<T?> {
+final class _RouterEntry<T extends Object> {
+  final List<T?> _routeByVerb;
+  final T Function(T)? _map;
+
   _RouterEntry()
     : _routeByVerb = List<T?>.filled(
         Method.values.length,
         null,
         growable: false,
-      );
+      ),
+      _map = null;
+
+  _RouterEntry._(this._routeByVerb, this._map);
+
+  // Share the method table and defer middleware until a route is selected.
+  _RouterEntry<T> mapped(T Function(T) outer) {
+    final inner = _map;
+    return _RouterEntry._(
+      _routeByVerb,
+      inner == null ? outer : (route) => outer(inner(route)),
+    );
+  }
 
   @pragma('vm:prefer-inline')
   void add(
@@ -110,8 +124,8 @@ final class Router<T extends Object> {
   /// Adds a middleware function to the router.
   ///
   /// The [path] defines the route pattern. Segments starting with `:` (e.g.,
-  /// `:id`) are treated as parameters. The [map] function transforms matched route
-  /// values during lookup, without modifying the stored routes.
+  /// `:id`) are treated as parameters. The [map] function transforms only the
+  /// route selected for the requested method, without modifying stored routes.
   ///
   /// Example (apply logging middleware to all routes under `/api`):
   /// ```dart
@@ -129,12 +143,7 @@ final class Router<T extends Object> {
   ///   ..use('/admin', authMiddleware());
   /// ```
   void use(String path, T Function(T) map) {
-    _allRoutes.use(
-      NormalizedPath(path),
-      (r) => _RouterEntry._(
-        List.of(r.map((v) => v == null ? null : map(v)), growable: false),
-      ),
-    );
+    _allRoutes.use(NormalizedPath(path), (entry) => entry.mapped(map));
   }
 
   /// Attaches a sub-router to this router at the specified [path].
@@ -188,7 +197,7 @@ final class Router<T extends Object> {
     final route = match.value.match(method);
     if (route == null) return MethodMiss(match.value.allowed);
 
-    return RouterMatch._(match, method, route);
+    return RouterMatch._(match, method, match.value._map?.call(route) ?? route);
   }
 
   /// Looks up a route for the [Uri] of a request.
