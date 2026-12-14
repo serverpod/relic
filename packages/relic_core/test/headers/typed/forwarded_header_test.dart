@@ -398,6 +398,16 @@ void main() {
         expect(encoded, equals([expectedString]));
       },
     );
+
+    test('Given a ForwardedHeader with a comma in a value, '
+        'when toStrings() is called, '
+        'then the value is quoted.', () {
+      final header = ForwardedHeader([ForwardedElement(host: 'a,b')]);
+
+      final encoded = header.toStrings();
+
+      expect(encoded, equals(['host="a,b"']));
+    });
   });
 
   group('ForwardedNode Parsing Logic', () {

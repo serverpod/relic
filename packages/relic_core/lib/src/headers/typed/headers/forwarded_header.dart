@@ -10,17 +10,9 @@ const int _comma = 0x2C;
 const int _semicolon = 0x3B;
 const int _equals = 0x3D;
 
-// RFC 7230: HTTP/1.1 Message Syntax
-// token = 1*tchar
-// tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" /
-//         "+" / "-" / "." / "^" / "_" / "`" / "|" / "~" /
-//         DIGIT / ALPHA
-final _isTokenRegExp = RegExp(r"^[a-zA-Z0-9!#$%&'*+-.^_`|~]+$");
-bool _isToken(String s) => _isTokenRegExp.hasMatch(s);
-
 String _quote(String rawValue) {
   // If rawValue is not a valid token, it must be a quoted-string.
-  if (!_isToken(rawValue)) {
+  if (!HeaderName.isToken(rawValue)) {
     // Minimal escaping for characters within a quoted-string:
     final escaped = rawValue.replaceAll(r'\', r'\\').replaceAll(r'"', r'\"');
     return '"$escaped"';
