@@ -13,6 +13,8 @@ extension RelicAppNativeServeEx on RelicApp {
   /// [noOfIsolates] isolates handle requests and share one native server,
   /// bound once. Each call mints its own group, so two calls never share a
   /// server and port 0 works with several isolates.
+  /// Startup fails with an [ArgumentError] if [noOfIsolates] exceeds
+  /// [NativeOptions.reactorCapacity] for the supplied [options].
   ///
   /// [address] defaults to [InternetAddress.loopbackIPv4]. [options] and
   /// [tls] go to [NativeAdapter.bind], and with [tls] the server speaks
@@ -24,6 +26,16 @@ extension RelicAppNativeServeEx on RelicApp {
     NativeOptions options = const NativeOptions(),
     NativeTls? tls,
   }) {
+    if (noOfIsolates > options.reactorCapacity) {
+      return Future.error(
+        ArgumentError.value(
+          noOfIsolates,
+          'noOfIsolates',
+          'Must not exceed reactorCapacity (${options.reactorCapacity})',
+        ),
+      );
+    }
+
     final group = 'relic_native/$pid/${_serveCount++}';
     return run(
       () => NativeAdapter.bind(
