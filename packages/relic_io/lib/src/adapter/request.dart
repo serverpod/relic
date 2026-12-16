@@ -95,11 +95,14 @@ final class _HttpHeadersStore extends HeaderStore {
 /// and dart:io drains it after the response instead of resetting the client.
 /// [onBodyEnd] runs when a chunked body has been read to its end.
 Body bodyFromHttpRequest(io.HttpRequest request, {void Function()? onBodyEnd}) {
+  // Before Dart 3.15, chunkedTransferEncoding is false for `Chunked` and for
+  // `gzip, chunked`.
+  final codings = request.headers[io.HttpHeaders.transferEncodingHeader]?.last;
+  final chunked =
+      request.headers.chunkedTransferEncoding ||
+      codings?.split(',').last.trim().toLowerCase() == 'chunked';
   final length = request.contentLength;
-  if (length < 0 && !request.headers.chunkedTransferEncoding) {
-    return Body.empty();
-  }
-  final chunked = length < 0;
+  if (!chunked && length < 0) return Body.empty();
   return Body(
     open: () => chunked && onBodyEnd != null
         ? request.transform(_endingWith(onBodyEnd))
