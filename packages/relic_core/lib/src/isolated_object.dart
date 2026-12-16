@@ -21,6 +21,7 @@ class IsolatedObject<T> {
 
     parentPort.handler = (dynamic message) async {
       if (message case final RemoteError e) {
+        parentPort.close();
         setupDone.completeError(e, e.stackTrace);
       } else {
         final toChild = message as SendPort;
@@ -77,6 +78,7 @@ class IsolatedObject<T> {
         toParent.send(childPort.sendPort); // complete handshake
       } catch (e, st) {
         toParent.send(RemoteError('$e', '$st'));
+        childPort.close();
         return;
       }
 
