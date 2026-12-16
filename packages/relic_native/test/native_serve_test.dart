@@ -4,24 +4,15 @@ import 'package:test/test.dart';
 
 void main() {
   test('Given fewer reactors than isolates, when serving natively, '
-      'then startup fails with an argument error', () async {
+      'then startup succeeds', () async {
     final app = RelicApp();
-
-    await expectLater(
-      app
-          .serveNative(
-            port: 0,
-            noOfIsolates: 2,
-            options: const NativeOptions(reactorCapacity: 1),
-          )
-          .timeout(const Duration(seconds: 2)),
-      throwsA(
-        isA<ArgumentError>().having(
-          (error) => error.name,
-          'name',
-          'noOfIsolates',
-        ),
-      ),
+    final server = await app.serveNative(
+      port: 0,
+      noOfIsolates: 2,
+      options: const NativeOptions(reactorCapacity: 1),
     );
+    addTearDown(() => server.close(force: true));
+
+    expect(server.port, isPositive);
   });
 }
