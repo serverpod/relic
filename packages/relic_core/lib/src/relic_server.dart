@@ -285,10 +285,14 @@ final class _RelicServer implements RelicServer {
     final capabilities = _adapter!.capabilities;
     if (capabilities.webSocket) {
       final compression = upgrade.compression;
-      final deflate = capabilities.webSocketDeflate && compression != null
-          ? negotiateWebSocketDeflate(request, compression)
-          : null;
-      final socket = exchange.upgradeWebSocket(acceptKey, deflate: deflate);
+      final socket = exchange is WebSocketDeflateExchange
+          ? exchange.upgradeWebSocket(
+              acceptKey,
+              deflate: capabilities.webSocketDeflate && compression != null
+                  ? negotiateWebSocketDeflate(request, compression)
+                  : null,
+            )
+          : exchange.upgradeWebSocket(acceptKey);
       if (socket is Future<RelicWebSocket>) {
         return socket.then((socket) => _handOver(socket, upgrade));
       }

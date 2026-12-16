@@ -81,7 +81,8 @@ final class AdapterCapabilities {
 
   /// Whether the adapter's framer compresses with permessage-deflate (RFC
   /// 7692). The core then negotiates the extension when an upgrade asks
-  /// for it, and hands the terms to [AdapterExchange.upgradeWebSocket].
+  /// for it, and hands the terms to an exchange that is a
+  /// [WebSocketDeflateExchange].
   final bool webSocketDeflate;
 
   const AdapterCapabilities({
@@ -174,10 +175,7 @@ abstract interface class AdapterExchange {
   /// it computed for the 101.
   ///
   /// Throws [UnsupportedError] unless [AdapterCapabilities.webSocket].
-  FutureOr<RelicWebSocket> upgradeWebSocket(
-    String acceptKey, {
-    WebSocketDeflate? deflate,
-  });
+  FutureOr<RelicWebSocket> upgradeWebSocket(String acceptKey);
 
   /// Drops the exchange without a response.
   ///
@@ -196,6 +194,24 @@ abstract interface class AdapterExchange {
   /// Completes when the exchange has fully finished: body flushed, upgraded,
   /// hijacked, aborted, or cancelled by the peer.
   Future<ExchangeEnd> get done;
+}
+
+/// An [AdapterExchange] whose WebSocket framer compresses with
+/// permessage-deflate (RFC 7692).
+///
+/// A separate interface, so an exchange written for 2.0 still implements
+/// [AdapterExchange].
+abstract interface class WebSocketDeflateExchange implements AdapterExchange {
+  /// Performs the WebSocket handshake on the [deflate] terms, and hands back
+  /// the socket.
+  ///
+  /// [deflate] is null unless [AdapterCapabilities.webSocketDeflate] is set
+  /// and the upgrade and the client both asked for compression.
+  @override
+  FutureOr<RelicWebSocket> upgradeWebSocket(
+    String acceptKey, {
+    WebSocketDeflate? deflate,
+  });
 }
 
 /// How an exchange ended, recorded once, with [done] for a caller that

@@ -23,11 +23,14 @@ final class _FakeAdapter implements Adapter {
     this.listeners = const [
       Listener(address: '127.0.0.1', port: 1, protocols: {HttpProtocol.http11}),
     ],
+    this.capabilities = const AdapterCapabilities(
+      hijack: true,
+      webSocket: true,
+    ),
   });
 
   @override
-  AdapterCapabilities get capabilities =>
-      const AdapterCapabilities(hijack: true, webSocket: true);
+  final AdapterCapabilities capabilities;
 
   @override
   final List<Listener> listeners;
@@ -51,14 +54,15 @@ final class _FakeAdapter implements Adapter {
 enum _Respond { sync, async, throwSync, failAsync }
 
 /// The headers of an opening handshake (RFC 6455 4.2.1), from [origin]
-/// when there is one.
-Headers _handshake({String? origin}) => Headers.build(
+/// and offering [extensions] when there are any.
+Headers _handshake({String? origin, String? extensions}) => Headers.build(
   (mh) => mh
     ..['upgrade'] = ['websocket']
     ..['connection'] = ['Upgrade']
     ..['sec-websocket-version'] = ['13']
     ..['sec-websocket-key'] = ['dGhlIHNhbXBsZSBub25jZQ==']
-    ..['origin'] = origin == null ? null : [origin],
+    ..['origin'] = origin == null ? null : [origin]
+    ..['sec-websocket-extensions'] = extensions == null ? null : [extensions],
 );
 
 final class _FakeExchange implements AdapterExchange {
@@ -119,10 +123,7 @@ final class _FakeExchange implements AdapterExchange {
   final webSocket = _FakeWebSocket();
 
   @override
-  FutureOr<RelicWebSocket> upgradeWebSocket(
-    String acceptKey, {
-    WebSocketDeflate? deflate,
-  }) {
+  FutureOr<RelicWebSocket> upgradeWebSocket(String acceptKey) {
     upgraded = true;
     _finish(ExchangeEnd.upgraded);
     return webSocket;
@@ -150,6 +151,23 @@ final class _FakeExchange implements AdapterExchange {
   }
 }
 
+/// An exchange that records the permessage-deflate terms it is handed.
+final class _FakeDeflateExchange extends _FakeExchange
+    implements WebSocketDeflateExchange {
+  WebSocketDeflate? deflate;
+
+  _FakeDeflateExchange({super.url, super.headers});
+
+  @override
+  FutureOr<RelicWebSocket> upgradeWebSocket(
+    String acceptKey, {
+    WebSocketDeflate? deflate,
+  }) {
+    this.deflate = deflate;
+    return super.upgradeWebSocket(acceptKey);
+  }
+}
+
 /// A socket whose peer the test can hang up, and that records the
 /// going-away close the server sends on shutdown.
 final class _FakeWebSocket extends Fake implements RelicWebSocket {
@@ -173,8 +191,14 @@ final class _FakeWebSocket extends Fake implements RelicWebSocket {
   }
 }
 
-Future<(RelicServer, _FakeAdapter)> _serve(Handler handler) async {
-  final adapter = _FakeAdapter();
+Future<(RelicServer, _FakeAdapter)> _serve(
+  Handler handler, {
+  AdapterCapabilities capabilities = const AdapterCapabilities(
+    hijack: true,
+    webSocket: true,
+  ),
+}) async {
+  final adapter = _FakeAdapter(capabilities: capabilities);
   final server = RelicServer(() => adapter);
   await server.mountAndStart(handler);
   return (server, adapter);
@@ -446,6 +470,46 @@ void main() {
 
     expect(exchange.upgraded, isTrue);
     expect(socket, isNotNull);
+  });
+
+  group('Given an adapter that compresses WebSockets and a handler that '
+      'upgrades with compression,', () {
+    const capabilities = AdapterCapabilities(
+      webSocket: true,
+      webSocketDeflate: true,
+    );
+    Handler upgrade() =>
+        (_) => WebSocketUpgrade(
+          (_) {},
+          compression: WebSocketCompression.defaults,
+        );
+    final url = Uri.parse('http://example.com/ws');
+    final headers = _handshake(
+      origin: 'http://example.com',
+      extensions: 'permessage-deflate',
+    );
+
+    test('when a WebSocketDeflateExchange offering deflate is pushed, '
+        'then it upgrades on the agreed terms', () async {
+      final (_, adapter) = await _serve(upgrade(), capabilities: capabilities);
+      final exchange = _FakeDeflateExchange(url: url, headers: headers);
+
+      await _push(adapter, exchange);
+
+      expect(exchange.upgraded, isTrue);
+      expect(exchange.deflate, isNotNull);
+    });
+
+    test('when an exchange that is no WebSocketDeflateExchange, as one '
+        'written for relic 2.1.0, offers deflate, '
+        'then it upgrades without terms', () async {
+      final (_, adapter) = await _serve(upgrade(), capabilities: capabilities);
+      final exchange = _FakeExchange(url: url, headers: headers);
+
+      await _push(adapter, exchange);
+
+      expect(exchange.upgraded, isTrue);
+    });
   });
 
   test('Given a handler that upgrades to WebSocket, '

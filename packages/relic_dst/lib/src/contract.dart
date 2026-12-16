@@ -106,7 +106,7 @@ final class ContractAdapter implements Adapter {
 }
 
 /// One exchange under the [ContractAdapter]'s watch.
-final class ContractExchange implements AdapterExchange {
+final class ContractExchange implements WebSocketDeflateExchange {
   final ContractAdapter _adapter;
   final AdapterExchange inner;
   String? _terminal;
@@ -237,7 +237,17 @@ final class ContractExchange implements AdapterExchange {
         'it was called',
       );
     }
-    return inner.upgradeWebSocket(acceptKey, deflate: deflate);
+    final inner = this.inner;
+    if (inner is WebSocketDeflateExchange) {
+      return inner.upgradeWebSocket(acceptKey, deflate: deflate);
+    }
+    if (_adapter.capabilities.webSocketDeflate) {
+      _violate(
+        'an adapter with webSocketDeflate has WebSocketDeflateExchange exchanges',
+        'its exchange is a ${inner.runtimeType}',
+      );
+    }
+    return inner.upgradeWebSocket(acceptKey);
   }
 
   @override
