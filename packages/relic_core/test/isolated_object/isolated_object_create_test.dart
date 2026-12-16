@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:isolate';
 
 import 'package:relic_core/relic_core.dart';
 import 'package:test/test.dart';
@@ -42,6 +43,45 @@ void main() {
       throwsA(anything),
     );
   });
+
+  test('Given a factory that throws, '
+      'when IsolatedObject is created, '
+      'then the isolate it spawned exits.', () async {
+    final exited = ReceivePort();
+    final onExit = exited.sendPort;
+
+    final isolated = IsolatedObject<_Counter>(() {
+      Isolate.current.addOnExitListener(onExit);
+      throw Exception('Factory failed');
+    });
+    await expectLater(
+      isolated.evaluate((counter) => counter.value),
+      throwsA(isA<RemoteError>()),
+    );
+
+    await expectLater(exited.first, completes);
+  });
+
+  test('Given a factory that throws, '
+      'when an isolate creates an IsolatedObject and handles the failure, '
+      'then that isolate exits.', () async {
+    final exited = ReceivePort();
+
+    await Isolate.spawn(_createFailing, null, onExit: exited.sendPort);
+
+    await expectLater(exited.first, completes);
+  });
+}
+
+Future<void> _createFailing(void _) async {
+  final isolated = IsolatedObject<_Counter>(() {
+    throw Exception('Factory failed');
+  });
+  try {
+    await isolated.evaluate((counter) => counter.value);
+  } on RemoteError {
+    // Expected.
+  }
 }
 
 class _Counter {
