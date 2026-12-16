@@ -59,7 +59,7 @@ sealed class RelicServer {
         'noOfIsolates',
         'Must be larger than 0',
       ),
-      == 1 => _RelicServer(adapterFactory),
+      == 1 => _RelicServer(adapterFactory()),
       _ => _MultiIsolateRelicServer(adapterFactory, noOfIsolates),
     };
   }
@@ -82,9 +82,7 @@ final class _RelicServer implements RelicServer {
   /// The raw channels handed to handlers, to close on shutdown.
   final _channels = <StreamChannel<Uint8List>>{};
 
-  /// Creates a server with the given parameters.
-  _RelicServer(Factory<Adapter> adapterFactory)
-    : _pendingAdapter = adapterFactory();
+  _RelicServer(this._pendingAdapter);
 
   /// Mounts a handler to the server and starts listening for requests.
   ///
@@ -478,7 +476,7 @@ void _logError(Request request, String message, StackTrace stackTrace) {
 final class _IsolatedRelicServer extends IsolatedObject<RelicServer>
     implements RelicServer {
   _IsolatedRelicServer(Factory<Adapter> adapterFactory)
-    : super(() => RelicServer(adapterFactory));
+    : super(() async => _RelicServer(await adapterFactory()));
 
   @override
   Future<void> close({bool force = false, Duration? grace}) async {
