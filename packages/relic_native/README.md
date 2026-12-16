@@ -89,6 +89,13 @@ with Zig through the build hook. The `zig` on `PATH` must be the version in
 `build.zig.zon`, or [anyzig](https://github.com/marler8997/anyzig), which
 picks it from that file.
 
+## Third-party licenses
+
+The prebuilt libraries contain code from other projects, such as AWS-LC
+and zlib. Their licenses are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+Include that file when you distribute an application that uses this
+package.
+
 ## Isolates
 
 Each isolate runs its own reactor on its own thread: the sockets, the
