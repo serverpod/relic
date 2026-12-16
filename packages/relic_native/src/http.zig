@@ -111,6 +111,9 @@ pub fn parseHead(bytes: []const u8, lines: []const Line, head_copy: ?[]u8, slots
     // A proxy in front and this server could otherwise frame the body
     // differently, which is request smuggling.
     if (framing.transfer_encoded and head.content_length != null) return error.MalformedHead;
+    // Without chunked as the last coding nothing says where the body ends,
+    // and its bytes would read as the next request (RFC 9112 6.3).
+    if (framing.transfer_encoded and head.transfer_encoding != .chunked) return error.MalformedHead;
     // Every Connection line counts, and close wins (RFC 9112 9.3).
     head.keep_alive = !framing.close_option and switch (head.version) {
         .@"HTTP/1.1" => true,
@@ -402,11 +405,12 @@ pub fn parseRequestLine(line: []const u8) ParseHeadError!Head {
 /// One transfer coding, or a content coding followed by one, as
 /// std.http reads the field: `chunked`, `gzip, chunked`.
 pub fn parseTransferEncoding(head: *Head, value: []const u8) ParseHeadError!void {
+    // No coding follows chunked, on a later line either.
+    if (head.transfer_encoding == .chunked) return error.MalformedHead;
     var codings = std.mem.splitBackwardsScalar(u8, value, ',');
     const last = codings.first();
     var next: ?[]const u8 = last;
     if (std.meta.stringToEnum(std.http.TransferEncoding, std.mem.trim(u8, last, " "))) |transfer| {
-        if (head.transfer_encoding != .none) return error.MalformedHead;
         head.transfer_encoding = transfer;
         next = codings.next();
     }
@@ -1137,6 +1141,31 @@ test "head: Transfer-Encoding beside Content-Length is refused" {
     try std.testing.expectError(error.MalformedHead, parseWholeHead("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", &head_copy, &slots));
     try std.testing.expectError(error.MalformedHead, parseWholeHead("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &head_copy, &slots));
     try std.testing.expectError(error.MalformedHead, parseWholeHead("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: gzip\r\n\r\n", &head_copy, &slots));
+}
+
+test "head: a Transfer-Encoding that does not end in chunked is refused" {
+    var head_copy: [max_head]u8 = undefined;
+    var slots: [max_headers]HeaderSlot = undefined;
+    const refused = [_][]const u8{
+        "Transfer-Encoding: gzip\r\n",
+        "Transfer-Encoding: identity\r\n",
+        "Transfer-Encoding: none\r\n",
+        "Transfer-Encoding: chunked, gzip\r\n",
+        "Transfer-Encoding: chunked, chunked\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+    };
+    inline for (refused) |field| {
+        try std.testing.expectError(error.MalformedHead, parseWholeHead("POST / HTTP/1.1\r\nHost: x\r\n" ++ field ++ "\r\n", &head_copy, &slots));
+    }
+    const taken = [_][]const u8{
+        "Transfer-Encoding: gzip, chunked\r\n",
+        "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+    };
+    inline for (taken) |field| {
+        const parsed = try parseWholeHead("POST / HTTP/1.1\r\nHost: x\r\n" ++ field ++ "\r\n", &head_copy, &slots);
+        try std.testing.expectEqual(.chunked, parsed.head.transfer_encoding);
+    }
 }
 
 test "fuzz: the request parse path panics on nothing and indexes within the head" {

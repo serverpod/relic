@@ -117,6 +117,20 @@ void main() {
     expect(reply, startsWith('HTTP/1.1 400'));
   });
 
+  for (final coding in ['gzip', 'identity', 'none']) {
+    test('Given a Transfer-Encoding of $coding alone, '
+        'when it is sent with a request as its body, '
+        'then the server answers 400 and closes.', () async {
+      final reply = await send(
+        'POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: $coding\r\n\r\n'
+        'GET / HTTP/1.1\r\nHost: x\r\n\r\n',
+      );
+
+      expect(reply, startsWith('HTTP/1.1 400'));
+      expect('HTTP/1.1'.allMatches(reply), hasLength(1));
+    });
+  }
+
   test('Given a request with two Content-Type fields, '
       'when it is sent, '
       'then the server answers 400 and closes.', () async {
