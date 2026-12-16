@@ -992,7 +992,7 @@ pub const Conn = struct {
     /// Answers a request's Expect header: 100 Continue for 100-continue,
     /// 417 and a close for anything else, which this returns false for.
     noinline fn answerExpect(c: *Conn, expect: []const u8, now: i64) bool {
-        if (!std.mem.eql(u8, expect, "100-continue")) {
+        if (!std.ascii.eqlIgnoreCase(expect, "100-continue")) {
             c.statusAndClose("417 Expectation Failed");
             return false;
         }
