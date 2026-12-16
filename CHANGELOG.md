@@ -1,17 +1,4 @@
-## 2.1.0-rc.3
-- fix: `ForwardedHeader` keeps a `Forwarded` element that repeats. The parser dropped it, so a client that sent the element its proxy would add could change which hop came last
-- fix: A delimiter inside a quoted string does not split a `Forwarded`, `Accept`, `TE` or `Cache-Control` value. `private="a, no-store, b"` used to turn on `no-store`
-  - An unterminated quoted string in `Forwarded`, `Accept` or `TE` is a `FormatException`
-  - `ForwardedHeader` quotes a value that holds a comma when it is encoded
-- fix: `If-Match` and `If-None-Match` take an ETag that contains a comma. Reading one used to end in a 400
-- fix: `IPAddress.parse` reads an IPv6 address with a dotted IPv4 tail, as in `::ffff:192.0.2.128`
-  - An IPv4 octet with a sign, a `0x` prefix, a leading zero or whitespace is a `FormatException`, as is an IPv6 segment with a sign or whitespace. `192.168.010.1` used to parse as `192.168.10.1`
-- perf: A route lookup applies the functions given to `Router.use` only to the route it selects, not to the route of every method at the path
-
-## 2.1.0-rc.2
-- perf: Less work per request in `relic_core` and `relic_headers`: a string body is encoded four ASCII characters at a time, `Cache-Control` through a byte buffer, the raw values of a header are kept per field with no map, and the values `Headers.transform` decoded carry over to the `Headers` it returns
-
-## 2.1.0-rc.1
+## 2.1.0
 - feat: `WebSocketUpgrade.compression` turns on permessage-deflate (RFC 7692) for a WebSocket, within the bounds of a `WebSocketCompression`: the windows, context takeover, the level and the size under which a message goes out as is
   - A WebSocket is compressed only when its upgrade asks for it, on every adapter. `relic_io` used to accept a client's offer with the defaults of `dart:io`. Pass `compression: WebSocketCompression.defaults` to keep doing so
   - Off is the default for two reasons. Compression keeps zlib state for every connection, about 100 KB more on an idle one as measured, and any client can ask for it. It is a security concern as well: a message that holds a secret beside text an attacker chooses gives the secret away through its compressed length, as in the CRIME and BREACH attacks
@@ -25,6 +12,15 @@
 - fix: With `useHostWhenRouting`, a request reaches only the routes of its own host
   - A `..` in the path cannot remove the host. A target that an adapter hands over as bytes, as `relic_native` does, could select another virtual host that way
   - A host that is empty, `.` or `..` has no route. The first path segment was routed as the host in its place
+- fix: `ForwardedHeader` keeps a `Forwarded` element that repeats. The parser dropped it, so a client that sent the element its proxy would add could change which hop came last
+- fix: A delimiter inside a quoted string does not split a `Forwarded`, `Accept`, `TE` or `Cache-Control` value. `private="a, no-store, b"` used to turn on `no-store`
+  - An unterminated quoted string in `Forwarded`, `Accept` or `TE` is a `FormatException`
+  - `ForwardedHeader` quotes a value that holds a comma when it is encoded
+- fix: `If-Match` and `If-None-Match` take an ETag that contains a comma. Reading one used to end in a 400
+- fix: `IPAddress.parse` reads an IPv6 address with a dotted IPv4 tail, as in `::ffff:192.0.2.128`
+  - An IPv4 octet with a sign, a `0x` prefix, a leading zero or whitespace is a `FormatException`, as is an IPv6 segment with a sign or whitespace. `192.168.010.1` used to parse as `192.168.10.1`
+- fix: Starting a server on more than one isolate throws when it cannot bind, as on a port in use. The start used to wait forever
+- fix: `relic_io` reads the body of a request whose last transfer coding is `chunked` in any case, as in `Transfer-Encoding: Chunked`. The handler used to get an empty body
 - fix: `relic_io` sends a 204 or a 304 without `Content-Length` (RFC 9110 8.6). It sent `content-length: 0`
 - fix: `relic_io` sends each chunk of a streamed body as the stream produces it. Small chunks used to wait until 8 KB had gathered or the stream ended
 - fix: A `RelicApp` started while another one closes still hot reloads. The subscription to the VM service's isolate events is made once and kept
@@ -33,7 +29,8 @@
   - Dates are compared at whole seconds, so an `If-Modified-Since` or an `If-Range` that echoes `Last-Modified` matches
   - A range that selects no bytes is dropped. With no range left the answer is 416, and a 416 carries `Content-Range: bytes */<size>`
   - `RangeHeader` skips empty list elements and rejects a position of more than 18 digits
-- perf: Less work per request in `relic_core` and `relic_headers`: a matched request is routed without type tests, a lookup makes its parameter map on its first capture, a response is written without closures, and header values are decoded without one
+- perf: A route lookup applies the functions given to `Router.use` only to the route it selects, not to the route of every method at the path
+- perf: Less work per request in `relic_core` and `relic_headers`: a matched request is routed without type tests, a lookup makes its parameter map on its first capture, a response is written without closures, header values are decoded without one, a string body is encoded four ASCII characters at a time, `Cache-Control` through a byte buffer, the raw values of a header are kept per field with no map, and the values `Headers.transform` decoded carry over to the `Headers` it returns
 
 ## 2.0.1
 - fix: `ContentTypeHeader` follows the media type grammar of RFC 9110 8.3.1. It reads the bytes with the scanner the other typed headers use, in place of the regular expressions of `http_parser`, and a value parses in about a seventh of the time

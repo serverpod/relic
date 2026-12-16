@@ -1,15 +1,17 @@
-## 2.1.0-rc.3
-- Built on `relic_core` 2.1.0-rc.3
-
-## 2.1.0-rc.2
-- perf: Built on the `relic_core` and `relic_headers` of 2.1.0-rc.2,
-  which encode a string body and `Cache-Control` with less work and keep
-  the raw values of a request header per field
-
-## 2.1.0-rc.1
+## 2.1.0
 - feat: A WebSocket whose upgrade asks for it with
   `WebSocketUpgrade.compression` is compressed with permessage-deflate
   (RFC 7692). zlib 1.3.1 is built into the library
+- fix: A request whose `Transfer-Encoding` does not end in `chunked`, as
+  in `gzip` or `identity`, gets 400 and the connection closes (RFC 9112
+  6.3). The server took it for a request with no body and read the body
+  as the next request. Behind a proxy that frames such a request
+  differently, that allows request smuggling
+- fix: Transfer codings and `Expect: 100-continue` match in any case.
+  `Transfer-Encoding: Chunked` used to get 400, and
+  `Expect: 100-Continue` 417
+- fix: A request with any `Content-Encoding` reaches the handler, with
+  the body as the client sent it. `br` and `GZIP` used to get 400
 - fix: A handler that read `Request.cancelled` and streams its response
   is told when the client resets the connection. `cancelled` completes,
   the response body stream is cancelled and a graceful `close()` returns
@@ -18,6 +20,11 @@
   connection with request bytes unread. The server reads what the
   client still sends for up to a second before it closes, where the
   close used to reset the connection
+- fix: `serveNative` on more than one isolate throws when it cannot bind,
+  as on a port in use. The start used to wait forever
+- fix: `serveNative` raises `NativeOptions.reactorCapacity` to
+  `noOfIsolates` when it is lower, so more than 64 isolates start with the
+  default options
 - fix: `bind` throws a `TlsException` for an RSA key under 2048 bits
 - perf: A state machine serves each connection, in place of a task with
   a stack of its own. The isolate's thread drives it as before, in the
@@ -49,6 +56,9 @@
   works on the connection's own buffers. The hybrid post-quantum key
   exchange X25519MLKEM768 stays. TLS throughput measured 2 to 13% under
   the build it replaces
+- docs: `THIRD_PARTY_NOTICES` holds the licenses of the code in the
+  prebuilt libraries. Include it when you distribute an application that
+  uses this package
 
 ## 2.0.1
 - fix: The request body takes its type from `relic_core`, and a request
