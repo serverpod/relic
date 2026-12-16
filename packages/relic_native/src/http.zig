@@ -54,9 +54,10 @@ pub const ParsedHead = struct { head: Head, count: u32, host_slot: i32 };
 ///
 /// The request line and the framing fields read as
 /// `std.http.Server.Request.Head.parse` reads them, which a test holds
-/// this to. That parser is not used. It splits the head with a two-byte
-/// sequence search and compares every field name against six names,
-/// which sampled at four percent of the isolate.
+/// this to, but for the spelling of transfer codings. That parser is not
+/// used. It splits the head with a two-byte sequence search and compares
+/// every field name against six names, which sampled at four percent of
+/// the isolate.
 pub fn parseHead(bytes: []const u8, lines: []const Line, head_copy: ?[]u8, slots: []HeaderSlot) ParseHeadError!ParsedHead {
     if (!std.mem.endsWith(u8, bytes, "\r\n\r\n")) return error.MalformedHead;
     if (lines.len == 0) return error.MalformedHead;
@@ -402,20 +403,36 @@ pub fn parseRequestLine(line: []const u8) ParseHeadError!Head {
     };
 }
 
+/// The codings `std.http.ContentEncoding.fromString` knows, which it
+/// matches in lower case alone.
+const content_codings = std.StaticStringMapWithEql(
+    std.http.ContentEncoding,
+    std.static_string_map.eqlAsciiIgnoreCase,
+).initComptime(.{
+    .{ "zstd", .zstd },
+    .{ "gzip", .gzip },
+    .{ "x-gzip", .gzip },
+    .{ "deflate", .deflate },
+    .{ "compress", .compress },
+    .{ "x-compress", .compress },
+    .{ "identity", .identity },
+});
+
 /// One transfer coding, or a content coding followed by one, as
-/// std.http reads the field: `chunked`, `gzip, chunked`.
+/// std.http reads the field: `chunked`, `gzip, chunked`. Unlike there,
+/// the names match in any case (RFC 9112 7) and a tab is whitespace.
 pub fn parseTransferEncoding(head: *Head, value: []const u8) ParseHeadError!void {
     // No coding follows chunked, on a later line either.
     if (head.transfer_encoding == .chunked) return error.MalformedHead;
     var codings = std.mem.splitBackwardsScalar(u8, value, ',');
     const last = codings.first();
     var next: ?[]const u8 = last;
-    if (std.meta.stringToEnum(std.http.TransferEncoding, std.mem.trim(u8, last, " "))) |transfer| {
-        head.transfer_encoding = transfer;
+    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, last, " \t"), "chunked")) {
+        head.transfer_encoding = .chunked;
         next = codings.next();
     }
     if (next) |second| {
-        const compression = std.http.ContentEncoding.fromString(std.mem.trim(u8, second, " ")) orelse
+        const compression = content_codings.get(std.mem.trim(u8, second, " \t")) orelse
             return error.MalformedHead;
         if (head.transfer_compression != .identity) return error.MalformedHead;
         head.transfer_compression = compression;
@@ -799,13 +816,21 @@ pub fn checkRequestBytes(bytes: []const u8) !void {
     while (true) {
         var scan: HeadScan = .{ .lines = &lines };
         const head = receiveHead(&in, &scan) catch return;
-        const reference = Head.parse(head);
         const index = parseHead(head, lines[0..scan.count], &head_copy, &slots) catch return;
-        // Stricter than std.http's parser and never looser, and the same
-        // reading of whatever both accept, except Connection. std reads
-        // each line's value as one token, the last line winning, and keeps
-        // an HTTP/1.0 connection alive on any token but close.
-        var expected = try reference;
+        // std.http gets the codings in the one spelling it reads.
+        var std_head: [2 * max_head]u8 = undefined;
+        @memcpy(std_head[0..head.len], head);
+        for (slots[0..index.count]) |slot| switch (slot.name_id) {
+            header_names.transfer_encoding => for (std_head[slot.value_off..][0..slot.value_len]) |*c| {
+                c.* = if (c.* == '\t') ' ' else std.ascii.toLower(c.*);
+            },
+            else => {},
+        };
+        // Stricter than std.http's parser on that head and never looser,
+        // and the same reading of whatever both accept, except Connection.
+        // std reads each line's value as one token, the last line winning,
+        // and keeps an HTTP/1.0 connection alive on any token but close.
+        var expected = try Head.parse(std_head[0..head.len]);
         var close_option = false;
         var keep_alive_option = false;
         var transfer_encoded = false;
@@ -845,6 +870,7 @@ pub const request_corpus = [_][]const u8{
     corpus("GET / HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nConnection: TE\r\n\r\n"),
     corpus("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloGET / HTTP/1.1\r\n\r\n"),
     corpus("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+    corpus("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: GZIP,\tChunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
     corpus("POST / HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET / HTTP/1.0\r\n\r\n"),
     corpus("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n"),
     corpus("PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nok"),
@@ -1148,6 +1174,7 @@ test "head: a Transfer-Encoding that does not end in chunked is refused" {
     var slots: [max_headers]HeaderSlot = undefined;
     const refused = [_][]const u8{
         "Transfer-Encoding: gzip\r\n",
+        "Transfer-Encoding: GZIP\r\n",
         "Transfer-Encoding: identity\r\n",
         "Transfer-Encoding: none\r\n",
         "Transfer-Encoding: chunked, gzip\r\n",
@@ -1165,6 +1192,23 @@ test "head: a Transfer-Encoding that does not end in chunked is refused" {
     inline for (taken) |field| {
         const parsed = try parseWholeHead("POST / HTTP/1.1\r\nHost: x\r\n" ++ field ++ "\r\n", &head_copy, &slots);
         try std.testing.expectEqual(.chunked, parsed.head.transfer_encoding);
+    }
+}
+
+test "head: a transfer coding is known in any case" {
+    var head_copy: [max_head]u8 = undefined;
+    var slots: [max_headers]HeaderSlot = undefined;
+    const chunked = try parseWholeHead("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\n\r\n", &head_copy, &slots);
+    try std.testing.expectEqual(.chunked, chunked.head.transfer_encoding);
+    const gzip = try parseWholeHead("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: GZIP,\tCHUNKED\r\n\r\n", &head_copy, &slots);
+    try std.testing.expectEqual(.chunked, gzip.head.transfer_encoding);
+    try std.testing.expectEqual(.gzip, gzip.head.transfer_compression);
+    try std.testing.expectError(error.MalformedHead, parseWholeHead("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: br, chunked\r\n\r\n", &head_copy, &slots));
+}
+
+test "head: the content codings are the ones std.http knows" {
+    for (content_codings.keys(), content_codings.values()) |name, coding| {
+        try std.testing.expectEqual(std.http.ContentEncoding.fromString(name), coding);
     }
 }
 
