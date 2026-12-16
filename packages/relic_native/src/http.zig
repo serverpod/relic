@@ -530,7 +530,7 @@ pub const BodyReader = union(enum) {
     /// 100-continue is HttpExpectationFailed.
     pub fn open(body: *BodyReader, head: *Head, in: *std.Io.Reader, out: *std.Io.Writer, buffer: []u8) error{ HttpExpectationFailed, WriteFailed }!*std.Io.Reader {
         if (head.expect) |expect| {
-            if (!std.mem.eql(u8, expect, "100-continue")) return error.HttpExpectationFailed;
+            if (!std.ascii.eqlIgnoreCase(expect, "100-continue")) return error.HttpExpectationFailed;
             try out.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
             try out.flush();
             head.expect = null;
@@ -1054,8 +1054,11 @@ test "body: a chunked body that breaks its framing or ends early is ReadFailed" 
 test "body: Expect 100-continue gets the interim answer, any other Expect fails" {
     var out: [64]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&out);
-    _ = try readTestBody(testHead(.none, 12, "100-continue"), "hello, world", &writer);
-    try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", writer.buffered());
+    for ([_][]const u8{ "100-continue", "100-Continue" }) |expect| {
+        writer.end = 0;
+        _ = try readTestBody(testHead(.none, 12, expect), "hello, world", &writer);
+        try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", writer.buffered());
+    }
     var in: std.Io.Reader = .fixed("hello, world");
     var head = testHead(.none, 12, "something-else");
     var body: BodyReader = .none;

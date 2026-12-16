@@ -131,6 +131,28 @@ void main() {
     });
   }
 
+  test('Given a handler that reads the body, '
+      'when a POST with an Expect of 100-Continue is sent, '
+      'then the client receives a 100 and the handler its body.', () async {
+    final echo = await serveNative(
+      (req) async =>
+          Response.ok(body: Body.fromString(await req.readAsString())),
+    );
+    addTearDown(() => echo.close(force: true));
+
+    final reply = await rawExchange(
+      echo.port,
+      'POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-Continue\r\n'
+      'Content-Length: 2\r\nConnection: close\r\n\r\nhi',
+    );
+
+    expect(
+      reply,
+      startsWith('HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n'),
+    );
+    expect(reply, endsWith('\r\n\r\nhi'));
+  });
+
   test('Given a request with two Content-Type fields, '
       'when it is sent, '
       'then the server answers 400 and closes.', () async {
