@@ -1,3 +1,7 @@
+## 2.1.1
+- fix: `NativeExchange` implements `WebSocketDeflateExchange`, which
+  `relic_core` 2.1.1 requires for WebSocket compression
+
 ## 2.1.0
 - feat: A WebSocket whose upgrade asks for it with
   `WebSocketUpgrade.compression` is compressed with permessage-deflate

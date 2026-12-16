@@ -1,3 +1,7 @@
+## 2.1.1
+- fix: `AdapterExchange.upgradeWebSocket` has its 2.0 signature again, so `relic_native` 2.0.x compiles against `relic_core` 2.1.1. The `deflate` parameter moved to the new `WebSocketDeflateExchange`, which `relic_io` and `relic_native` implement
+  - Upgrade `relic_io` and `relic_native` to 2.1.1 to keep WebSocket compression
+
 ## 2.1.0
 - feat: `WebSocketUpgrade.compression` turns on permessage-deflate (RFC 7692) for a WebSocket, within the bounds of a `WebSocketCompression`: the windows, context takeover, the level and the size under which a message goes out as is
   - A WebSocket is compressed only when its upgrade asks for it, on every adapter. `relic_io` used to accept a client's offer with the defaults of `dart:io`. Pass `compression: WebSocketCompression.defaults` to keep doing so
