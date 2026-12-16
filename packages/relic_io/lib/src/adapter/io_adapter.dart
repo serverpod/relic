@@ -174,7 +174,9 @@ class IOAdapter implements Adapter {
 }
 
 /// One `dart:io` request and its response.
-final class _IOExchange with ExchangeEndState implements AdapterExchange {
+final class _IOExchange
+    with ExchangeEndState
+    implements WebSocketDeflateExchange {
   final IOAdapter _adapter;
   final io.HttpRequest _request;
 

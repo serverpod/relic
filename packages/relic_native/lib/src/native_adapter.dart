@@ -770,7 +770,7 @@ enum _Stage {
 /// within the 29.
 final class NativeExchange extends LinkedListEntry<NativeExchange>
     with ExchangeEndState
-    implements AdapterExchange {
+    implements WebSocketDeflateExchange {
   final NativeAdapter _adapter;
 
   /// The native view, null once the native side has freed the exchange or
