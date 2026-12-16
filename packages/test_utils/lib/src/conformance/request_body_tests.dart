@@ -93,6 +93,26 @@ void requestBodyTests(AdapterConformance conformance) {
       expect(reply, startsWith('HTTP/1.1 400 Bad Request\r\n'));
     });
 
+    for (final coding in ['Chunked', 'CHUNKED']) {
+      test('when a POST sends it with a Transfer-Encoding of $coding, '
+          'then the handler reads it.', () async {
+        await serve(
+          (req) async =>
+              Response.ok(body: Body.fromString(await req.readAsString())),
+        );
+
+        final reply = await rawExchange(
+          server!.port,
+          'POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: $coding\r\n'
+          'Connection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n',
+          connect: conformance.connect,
+        );
+
+        expect(reply, startsWith('HTTP/1.1 200 OK\r\n'));
+        expect(splitHead(reply).body, 'hi');
+      });
+    }
+
     test('when a bodiless GET declares a Content-Type that does not parse, '
         'then the handler answers it.', () async {
       await serve((req) => Response.ok(body: Body.fromString('served')));
