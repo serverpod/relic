@@ -113,6 +113,27 @@ void requestBodyTests(AdapterConformance conformance) {
       });
     }
 
+    for (final coding in ['br', 'GZIP', 'gzip, br', 'aes128gcm']) {
+      test('when a POST declares a Content-Encoding of $coding, '
+          'then the handler gets the header and the bytes as sent.', () async {
+        await serve((req) async {
+          final text = await req.readAsString();
+          final codings = req.headers['content-encoding']?.join(', ');
+          return Response.ok(body: Body.fromString('$codings $text'));
+        });
+
+        final reply = await rawExchange(
+          server!.port,
+          'POST / HTTP/1.1\r\nHost: x\r\nContent-Encoding: $coding\r\n'
+          'Content-Length: 2\r\nConnection: close\r\n\r\nhi',
+          connect: conformance.connect,
+        );
+
+        expect(reply, startsWith('HTTP/1.1 200 OK\r\n'));
+        expect(splitHead(reply).body, '$coding hi');
+      });
+    }
+
     test('when a bodiless GET declares a Content-Type that does not parse, '
         'then the handler answers it.', () async {
       await serve((req) => Response.ok(body: Body.fromString('served')));

@@ -98,7 +98,6 @@ pub fn parseHead(bytes: []const u8, lines: []const Line, head_copy: ?[]u8, slots
             header_names.connection,
             header_names.content_type,
             header_names.content_length,
-            header_names.content_encoding,
             header_names.transfer_encoding,
             => try readFraming(&head, &framing, id, value),
             else => {},
@@ -153,11 +152,6 @@ noinline fn readFraming(head: *Head, framing: *Framing, id: i32, value: []const 
         header_names.content_length => {
             if (head.content_length != null) return error.MalformedHead;
             head.content_length = parseContentLength(value) orelse return error.MalformedHead;
-        },
-        header_names.content_encoding => {
-            if (head.transfer_compression != .identity) return error.MalformedHead;
-            head.transfer_compression = std.http.ContentEncoding.fromString(std.mem.trim(u8, value, " ")) orelse
-                return error.MalformedHead;
         },
         header_names.transfer_encoding => {
             framing.transfer_encoded = true;
@@ -824,6 +818,8 @@ pub fn checkRequestBytes(bytes: []const u8) !void {
             header_names.transfer_encoding => for (std_head[slot.value_off..][0..slot.value_len]) |*c| {
                 c.* = if (c.* == '\t') ' ' else std.ascii.toLower(c.*);
             },
+            // std.http refuses an unknown coding here, and skips an unknown field.
+            header_names.content_encoding => std_head[slot.name_off] = 'X',
             else => {},
         };
         // Stricter than std.http's parser on that head and never looser,
@@ -875,6 +871,7 @@ pub const request_corpus = [_][]const u8{
     corpus("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n"),
     corpus("PUT / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nok"),
     corpus("DELETE / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc"),
+    corpus("POST / HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip, br\r\nContent-Length: 2\r\n\r\nhi"),
     corpus("GET / HTTP/1.1\r\nA:1\r\nB: 2\r\nC:  3  \r\nD\r\n\r\n"),
     corpus("GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n"),
     corpus("GET / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n"),
@@ -1210,6 +1207,14 @@ test "head: the content codings are the ones std.http knows" {
     for (content_codings.keys(), content_codings.values()) |name, coding| {
         try std.testing.expectEqual(std.http.ContentEncoding.fromString(name), coding);
     }
+}
+
+test "head: a Content-Encoding has no say in the framing" {
+    var head_copy: [max_head]u8 = undefined;
+    var slots: [max_headers]HeaderSlot = undefined;
+    const br = try parseWholeHead("POST / HTTP/1.1\r\nHost: x\r\nContent-Encoding: GZIP\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\n", &head_copy, &slots);
+    try std.testing.expectEqual(@as(?u64, 2), br.head.content_length);
+    try std.testing.expectEqual(.identity, br.head.transfer_compression);
 }
 
 test "fuzz: the request parse path panics on nothing and indexes within the head" {
