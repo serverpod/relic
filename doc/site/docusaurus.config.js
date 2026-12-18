@@ -76,39 +76,56 @@ const config = {
     ({
       colorMode: {
         respectPrefersColorScheme: true,
-        disableSwitch: false,
+        // As on docs.serverpod.dev: follow the system theme, with no switch
+        // in the menu bar.
+        disableSwitch: true,
       },
       navbar: {
-        // title: 'My Site',
         logo: {
           alt: 'Serverpod Logo',
           src: 'img/logo-horizontal.svg',
           srcDark: 'img/logo-horizontal-dark.svg',
           href: 'https://serverpod.dev',
+          target: '_self',
         },
+        // The same menu bar as docs.serverpod.dev, so moving between the
+        // Serverpod docs and the Relic docs feels like one site. The "Docs"
+        // link beside the logo is added in src/theme/Navbar/Logo. Relic is
+        // highlighted on every page; the other products open on
+        // docs.serverpod.dev.
         items: [
           {
             type: 'docsVersionDropdown',
             position: 'left',
           },
           {
+            href: 'https://docs.serverpod.dev/appstudio',
+            label: 'App Studio',
+            target: '_self',
+            position: 'right',
+          },
+          {
+            href: 'https://docs.serverpod.dev/framework',
+            label: 'Serverpod Framework',
+            target: '_self',
+            position: 'right',
+          },
+          {
+            href: 'https://docs.serverpod.dev/cloud',
+            label: 'Serverpod Cloud',
+            target: '_self',
+            position: 'right',
+          },
+          {
+            type: 'doc',
+            docId: 'index',
+            label: 'Relic',
+            position: 'right',
+          },
+          {
             href: 'https://pub.dev/documentation/relic/latest/relic/',
-            label: 'API Reference',
-            position: 'right',
-          },
-          {
-            href: 'https://careers.serverpod.dev/',
-            label: 'Career',
-            position: 'right',
-          },
-          {
-            href: 'https://twitter.com/ServerpodDev',
-            label: 'Twitter',
-            position: 'right',
-          },
-          {
-            href: 'https://github.com/serverpod/relic',
-            label: 'GitHub',
+            label: 'API reference',
+            target: '_self',
             position: 'right',
           },
           {
