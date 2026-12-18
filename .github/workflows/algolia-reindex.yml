@@ -5,8 +5,9 @@ name: Algolia reindex
 # released version of the Relic docs.
 on:
   schedule:
-    # Daily at 04:23 UTC, off the hour, when GitHub delays scheduled runs most.
-    - cron: '23 4 * * *'
+    # Daily at 05:41 UTC, off the hour, when GitHub delays scheduled runs most,
+    # and apart from the serverpod_docs crawl at 04:23 UTC.
+    - cron: '41 5 * * *'
   workflow_dispatch:
     inputs:
       force:
