@@ -5,6 +5,14 @@ import { themes } from 'prism-react-renderer';
 const lightCodeTheme = themes.github;
 const darkCodeTheme = themes.dracula;
 
+// Only the latest released version is indexed by search engines and Algolia.
+// Next (unreleased) and older versions get a noindex tag and are left out of
+// the sitemap.
+const [, ...olderVersions] = require('./versions.json');
+const noIndexVersions = Object.fromEntries(
+  ['current', ...olderVersions].map((version) => [version, { noIndex: true }]),
+);
+
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'Relic',
@@ -43,6 +51,7 @@ const config = {
           // Please change this to your repo.
           editUrl: 'https://github.com/serverpod/relic/tree/main/doc/site/',
           breadcrumbs: false,
+          versions: noIndexVersions,
           remarkPlugins: [
             [
               require('blended-include-code-plugin'),
