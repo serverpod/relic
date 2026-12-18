@@ -92,12 +92,9 @@ const config = {
         // Serverpod docs and the Relic docs feels like one site. The "Docs"
         // link beside the logo is added in src/theme/Navbar/Logo. Relic is
         // highlighted on every page; the other products open on
-        // docs.serverpod.dev.
+        // docs.serverpod.dev. The version picker is in the docs sidebar:
+        // src/components/SidebarVersionPicker.
         items: [
-          {
-            type: 'docsVersionDropdown',
-            position: 'left',
-          },
           {
             href: 'https://docs.serverpod.dev/appstudio',
             label: 'App Studio',

@@ -1,0 +1,105 @@
+.picker {
+  position: relative;
+  margin: 0.75rem 0.75rem 0.25rem;
+}
+
+.button {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: 2.25rem;
+  padding: 0 0.65rem;
+  border: 1px solid var(--docs-line-strong);
+  border-radius: 8px;
+  background: var(--ifm-background-surface-color);
+  color: var(--ifm-color-content);
+  font: inherit;
+  font-size: 0.875rem;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.button:hover {
+  border-color: var(--ifm-color-primary);
+}
+
+.current {
+  font-weight: 600;
+}
+
+.latest {
+  padding: 0.05rem 0.5rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ifm-color-primary) 12%, transparent);
+  color: var(--ifm-color-primary);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.chevron {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--ifm-color-content-secondary);
+  transition: transform 0.15s ease;
+}
+
+.chevronOpen {
+  transform: rotate(180deg);
+}
+
+/* No `display` here, so the `hidden` attribute keeps the closed list hidden. */
+.menu {
+  position: absolute;
+  top: calc(100% + 0.25rem);
+  right: 0;
+  left: 0;
+  z-index: 10;
+  max-height: min(20rem, 60vh);
+  margin: 0;
+  padding: 0.25rem;
+  overflow-y: auto;
+  border: 1px solid var(--docs-line-strong);
+  border-radius: 8px;
+  background: var(--ifm-background-surface-color);
+  box-shadow: var(--ifm-global-shadow-md);
+  list-style: none;
+}
+
+/* In the mobile menu the list opens in the page flow, not as an overlay. */
+@media (max-width: 996px) {
+  .menu {
+    position: static;
+    margin-top: 0.25rem;
+    box-shadow: none;
+  }
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: 6px;
+  color: var(--ifm-menu-color);
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.item:hover {
+  background: var(--docs-surface-subtle);
+  color: var(--docs-ink);
+  text-decoration: none;
+}
+
+.itemActive,
+.itemActive:hover {
+  color: var(--ifm-menu-color-active);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chevron {
+    transition: none;
+  }
+}

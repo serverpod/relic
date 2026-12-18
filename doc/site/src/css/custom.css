@@ -210,3 +210,15 @@ a.navbar__link svg use[href="#theme-svg-external-link"] {
   }
 }
 
+
+/*
+ * The sidebar version picker (src/components/SidebarVersionPicker) already
+ * shows the version on desktop, so the badge above the page title is hidden
+ * there. On narrow screens the picker is inside the menu, so the badge stays.
+ * Copied from docs.serverpod.dev.
+ */
+@media (min-width: 997px) {
+  .theme-doc-version-badge {
+    display: none;
+  }
+}
