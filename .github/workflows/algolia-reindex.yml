@@ -1,0 +1,77 @@
+name: Algolia reindex
+
+# Asks the Algolia crawler to recrawl the live site once a day, but only when
+# the docs readers search by default changed since the last run: the latest
+# released version of the Relic docs.
+on:
+  schedule:
+    # Daily at 04:23 UTC, off the hour, when GitHub delays scheduled runs most.
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Reindex even if the docs have not changed'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: algolia-reindex
+  cancel-in-progress: false
+
+jobs:
+  reindex:
+    if: github.repository == 'serverpod/relic'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Check for docs changes
+        id: changes
+        run: |
+          if [ "${{ inputs.force }}" = "true" ]; then
+            echo "Forced run."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          site=doc/site
+          latest=$(jq -r '.[0]' "$site/versions.json")
+          paths=(
+            "$site/versioned_docs/version-$latest"
+            "$site/versioned_sidebars/version-$latest-sidebars.json"
+            "$site/versions.json"
+          )
+
+          # The window ends an hour ago so the deploy of a recent merge has
+          # time to finish before the crawler visits the site. It spans 26
+          # hours, two more than the time between runs, so a run that starts
+          # up to two hours late doesn't leave a gap.
+          commits=$(git log --since="27 hours ago" --until="1 hour ago" \
+            --format='%h %s' main -- "${paths[@]}")
+
+          if [ -n "$commits" ]; then
+            echo "Docs changed (latest version: $latest):"
+            echo "$commits"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No docs changes in the last day (latest version: $latest)."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger Algolia crawler
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          CRAWLER_ID: ${{ vars.ALGOLIA_CRAWLER_ID }}
+          CRAWLER_USER_ID: ${{ secrets.ALGOLIA_CRAWLER_USER_ID }}
+          CRAWLER_API_KEY: ${{ secrets.ALGOLIA_CRAWLER_API_KEY }}
+        run: |
+          curl --fail-with-body --silent --show-error \
+            -X POST \
+            -u "$CRAWLER_USER_ID:$CRAWLER_API_KEY" \
+            "https://crawler.algolia.com/api/1/crawlers/$CRAWLER_ID/reindex"
