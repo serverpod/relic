@@ -140,6 +140,22 @@ const config = {
         darkTheme: darkCodeTheme,
         additionalLanguages: ['dart', 'bash'],
       },
+      // Searches the index shared with docs.serverpod.dev, so readers find
+      // the Relic docs and the Serverpod docs from either site. The search-only
+      // `apiKey` is safe to commit.
+      algolia: {
+        appId: '6LZRX3JBXY',
+        indexName: 'Serverpod docs',
+        apiKey: '2f0125e1ff6fe9469eac332ea47423d6',
+        // Contextual search would only show pages tagged with this site's
+        // docs version. The index holds only the current version of each
+        // product, so searching all of it shows Relic and the current
+        // Serverpod docs (Framework, Cloud and App Studio).
+        contextualSearch: false,
+        // Results on docs.serverpod.dev open there instead of as a path on
+        // this site.
+        externalUrlRegex: 'docs\\.serverpod\\.dev',
+      },
     }),
   plugins: [
     [
