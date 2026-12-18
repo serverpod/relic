@@ -37,3 +37,188 @@
 [data-theme='dark'] .docusaurus-highlight-code-line {
   background-color: rgba(0, 0, 0, 0.3);
 }
+
+/*------------------------------------------------------------------------------
+ * Menu bar, copied from docs.serverpod.dev (serverpod/serverpod_docs,
+ * src/css/custom.css: the navbar design tokens and the "Navbar" sections), so
+ * both docs sites share one menu bar. Keep the two in step.
+ *----------------------------------------------------------------------------*/
+
+:root {
+  --ifm-navbar-height: 4rem;
+  --ifm-navbar-item-padding-vertical: 0.2rem;
+  --ifm-navbar-item-padding-horizontal: 0.65rem;
+  --ifm-navbar-background-color: var(--ifm-background-surface-color);
+  --ifm-navbar-link-color: #5b6474;
+  --ifm-navbar-link-hover-color: var(--docs-ink);
+
+  --docs-ink: #0c1043;
+  --docs-muted: #6b7280;
+  --docs-line: #e5e7eb;
+  --docs-line-strong: #d1d5db;
+  --docs-surface-subtle: #f7f8fc;
+  --docs-navbar-line: rgba(0, 0, 0, 0.05);
+}
+
+/* `html` is needed to outrank Infima's own dark theme values. */
+html[data-theme='dark'] {
+  --ifm-navbar-link-color: #b8bfce;
+
+  --docs-ink: #f3f5fb;
+  --docs-muted: #9aa3b5;
+  --docs-line: rgba(255, 255, 255, 0.12);
+  --docs-line-strong: rgba(255, 255, 255, 0.24);
+  --docs-surface-subtle: #2d2e31;
+  --docs-navbar-line: rgba(255, 255, 255, 0.05);
+}
+
+/*------------------------------------------------------------------------------
+ * Navbar
+ *----------------------------------------------------------------------------*/
+
+.navbar {
+  border-bottom: 1px solid var(--docs-navbar-line);
+  box-shadow: none;
+}
+
+.navbar__search-input {
+  font-size: 0.875rem;
+  height: 1.75rem;
+}
+
+/*
+ * Match top bar links to sidebar weight/size.
+ * Do not set display (or use !important on it) below 997px: Infima hides
+ * `.navbar__item` there, but our custom links use `navbar__item navbar__link`
+ * on the same element, so a global `display: flex` would override `display: none`
+ * and collide with DocSearch’s absolutely positioned search (≤996px).
+ */
+.navbar__link {
+  font-size: 0.9375rem !important;
+  line-height: 1.3 !important;
+  font-weight: 500 !important;
+}
+
+@media (min-width: 997px) {
+  .navbar__link {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+}
+
+/* The product whose docs are open. */
+.navbar__link--active,
+.navbar__link--active:hover {
+  color: var(--ifm-color-primary);
+  font-weight: 500 !important;
+}
+
+/* "Docs" link beside the logo: src/theme/Navbar/Logo. */
+.navbar-docs-label,
+.navbar-docs-label:hover {
+  margin-left: -0.25rem;
+  /* The vertical padding keeps the link at least 24px tall. */
+  padding: 0.125rem 0 0.125rem 0.75rem;
+  border-left: 1px solid var(--docs-line-strong);
+  color: var(--docs-ink);
+  font-weight: 600;
+  line-height: 1.3;
+  text-decoration: none;
+}
+
+.navbar-docs-label:hover {
+  color: var(--ifm-color-primary);
+}
+
+/* On narrow screens it shows in the mobile menu only, not in the top bar. */
+@media (max-width: 996px) {
+  .navbar__inner .navbar-docs-label {
+    display: none;
+  }
+}
+
+.navbar .DocSearch-Button {
+  border: 1px solid var(--docs-line);
+  background: var(--docs-surface-subtle);
+  color: var(--docs-muted);
+}
+
+.navbar .DocSearch-Button .DocSearch-Search-Icon,
+.navbar .DocSearch-Button-Placeholder {
+  color: var(--docs-muted);
+}
+
+.navbar .DocSearch-Button-Key {
+  background: var(--ifm-background-surface-color);
+  border: 1px solid var(--docs-line);
+  color: var(--docs-muted);
+}
+
+@media (min-width: 1100px) {
+  .navbar .DocSearch-Button {
+    width: 220px;
+  }
+}
+
+/* Hide “opens in new tab” icon in navbar (stable attribute selectors; class is CSS-module hashed) */
+a.navbar__link svg[aria-label*="opens in new tab"] {
+  display: none !important;
+}
+
+a.navbar__link svg use[href="#theme-svg-external-link"] {
+  display: none !important;
+}
+
+/* Same for the product links in the mobile menu. */
+.navbar-sidebar .menu__link svg {
+  display: none;
+}
+
+/*------------------------------------------------------------------------------
+ * Navbar — narrow screens
+ *----------------------------------------------------------------------------*/
+
+/*
+ * Docusaurus theme-search-algolia: `.navbarSearchContainer` is `position: absolute`
+ * for max-width 996px. Keep search in normal flow so nothing stacks under it if
+ * extra navbar items are visible in this range.
+ */
+@media (max-width: 996px) {
+  .navbar__items--right [class*='navbarSearchContainer'] {
+    position: static !important;
+    right: auto !important;
+  }
+
+  /* Mobile sidebar toggle: Docusaurus IconMenu default is 30×30px */
+  .navbar__toggle svg {
+    width: 22.5px !important;
+    height: 22.5px !important;
+  }
+
+  /* Infima default gap toggle → brand is 0.5rem */
+  .navbar__toggle {
+    margin-right: 1rem !important;
+  }
+
+  /*
+   * Infima pulls "Back to main menu" up against the menu header, as a tinted
+   * bar. Here it has no background, so it keeps the menu's own top padding.
+   */
+  .navbar-sidebar__back {
+    top: 0;
+  }
+}
+
+
+/*
+ * The sidebar version picker (src/components/SidebarVersionPicker) already
+ * shows the version on desktop, so the badge above the page title is hidden
+ * there. On narrow screens the picker is inside the menu, so the badge stays.
+ * Copied from docs.serverpod.dev.
+ */
+@media (min-width: 997px) {
+  .theme-doc-version-badge {
+    display: none;
+  }
+}
