@@ -16,6 +16,15 @@ const config = {
   organizationName: 'serverpod', // Usually your GitHub org/user name.
   projectName: 'relic', // Usually your repo name.
   trailingSlash: false,
+  headTags: [
+    {
+      tagName: 'meta',
+      attributes: {
+        name: 'algolia-site-verification',
+        content: '1EF8A34ACEB65B30',
+      },
+    },
+  ],
   markdown: {
     mermaid: true,
     hooks: {
