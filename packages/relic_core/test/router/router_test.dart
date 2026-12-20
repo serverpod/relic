@@ -640,6 +640,15 @@ void main() {
       );
     });
 
+    test('when the same sub-router is attached under two prefixes, '
+        'then paths includes the routes under both prefixes', () {
+      subRouter.get('/item', 'item_handler');
+      mainRouter.attach('/v2', subRouter);
+      mainRouter.attach('/v1', subRouter);
+
+      expect(mainRouter.paths, equals(['/v1/item', '/v2/item']));
+    });
+
     test('when a sub-route conflicts with an existing direct route, '
         'then it throws and original route remains', () {
       mainRouter.get('/parent/existing_child', 'direct_child_handler_on_main');

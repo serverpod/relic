@@ -176,6 +176,9 @@ final class RelicApp implements RelicRouter, _Reloadable {
   PathTrie<_RouterEntry<Handler>> get _allRoutes => delegate._allRoutes;
 
   @override
+  Iterable<String> get paths => delegate.paths;
+
+  @override
   bool get isEmpty => delegate.isEmpty;
 
   @override
