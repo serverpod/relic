@@ -19,7 +19,7 @@ workspace:
 dev_dependencies:
   # melos allows 0.3.4, which cannot find melos on Dart 3.14.
   cli_launcher: ^0.3.4+1
-  melos: 8.10.2
+  melos: 8.11.1
 
 melos:
   packages:
