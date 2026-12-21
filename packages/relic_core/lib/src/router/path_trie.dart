@@ -598,7 +598,8 @@ final class PathTrie<T extends Object> {
   /// sorted alphabetically, with dynamic segments following literals.
   /// Only paths with associated values are included.
   ///
-  /// Handles cycles created by self-attachment by tracking visited nodes.
+  /// Handles cycles created by self-attachment by tracking nodes on the
+  /// current traversal branch.
   Iterable<String> get paths sync* {
     yield* _enumeratePaths(_root, '', <_TrieNode<T>>{});
   }
@@ -606,9 +607,9 @@ final class PathTrie<T extends Object> {
   Iterable<String> _enumeratePaths(
     _TrieNode<T> node,
     String currentPath,
-    Set<_TrieNode<T>> visited,
+    Set<_TrieNode<T>> ancestors,
   ) sync* {
-    if (!visited.add(node)) return; // Cycle detection
+    if (!ancestors.add(node)) return;
 
     if (node.value != null) {
       yield currentPath.isEmpty ? '/' : currentPath;
@@ -620,7 +621,7 @@ final class PathTrie<T extends Object> {
       yield* _enumeratePaths(
         node.children[segment]!,
         '$currentPath/$segment',
-        visited,
+        ancestors,
       );
     }
 
@@ -635,9 +636,11 @@ final class PathTrie<T extends Object> {
       yield* _enumeratePaths(
         dynamicSegment.node,
         '$currentPath/$segmentStr',
-        visited,
+        ancestors,
       );
     }
+
+    ancestors.remove(node);
   }
 
   @override

@@ -208,6 +208,12 @@ final class Router<T extends Object> {
   LookupResult<T> lookupUri(Method method, Uri url, {bool backtrack = true}) =>
       lookupPath(method, NormalizedPath.fromUri(url), backtrack: backtrack);
 
+  /// Returns all registered path patterns, including attached routes.
+  ///
+  /// Each pattern appears once, regardless of how many methods are registered
+  /// for it. Literal segments are sorted alphabetically before dynamic ones.
+  Iterable<String> get paths => _allRoutes.paths;
+
   /// Returns true if the router has no routes.
   bool get isEmpty => _allRoutes.isEmpty;
 
