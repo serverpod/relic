@@ -1,10 +1,24 @@
-/**
- * Any CSS included here will be global. The classic template
- * bundles Infima by default. Infima is a CSS framework designed to
- * work well for content-centric websites.
- */
+/*------------------------------------------------------------------------------
+ * Relic docs — global styles (Docusaurus + Infima).
+ *
+ * Based on docs.serverpod.dev (serverpod/serverpod_docs,
+ * src/css/custom.css), so both docs sites look the same. Only the parts that
+ * the Relic docs use are here, and class names follow Relic's own naming
+ * (for example, every sidebar icon class is `sidebar-icon-*`). The goal is
+ * the same look, not identical code: when a shared style changes there,
+ * bring the change here too.
+ *----------------------------------------------------------------------------*/
 
-/* You can override the default Infima variables here. */
+/*------------------------------------------------------------------------------
+ * Fonts
+ *----------------------------------------------------------------------------*/
+
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,700;1,400&display=swap');
+
+/*------------------------------------------------------------------------------
+ * Design tokens — light theme
+ *----------------------------------------------------------------------------*/
+
 :root {
   --ifm-color-primary: #0950c3;
   --ifm-color-primary-dark: #0848af;
@@ -13,56 +27,93 @@
   --ifm-color-primary-light: #0a58d6;
   --ifm-color-primary-lighter: #0a5ce0;
   --ifm-color-primary-lightest: #156af4;
-  --ifm-code-font-size: 95%;
+
+  /* Base font stack; typography scale aligned with Stripe-like docs. */
+  --ifm-font-family-base: ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+  --ifm-code-font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+
+  /* Body text */
+  --ifm-font-size-base: 1rem; /* 16px */
+  --ifm-line-height-base: 1.6;
+
+  /* Headings */
+  --ifm-heading-color: #32325d;
+  --ifm-heading-font-weight: 700;
+  --ifm-heading-line-height: 1.2;
+  --ifm-heading-margin-bottom: 0.75rem;
+  --ifm-h1-font-size: 1.85rem;
+  --ifm-h2-font-size: 1.3rem;
+  --ifm-h3-font-size: 1.2rem;
+  --ifm-h4-font-size: 1.1rem;
+  --ifm-h5-font-size: 1rem;
+  --ifm-h6-font-size: 0.93rem;
+
+  /* Body colors */
+  --ifm-color-content: #32325d;
+  --ifm-color-content-secondary: #5b6474;
+
+  /* Code blocks */
+  --ifm-code-font-size: 0.85rem;
+  --ifm-code-background: rgb(246, 247, 248);
+  --ifm-pre-padding: 0.75rem;
+  --ifm-pre-line-height: 1.4;
+
+  /* Shared border for inline code and fenced blocks */
+  --docs-code-border-color: color-mix(
+    in srgb,
+    var(--ifm-alert-border-color, var(--ifm-color-primary)) 20%,
+    transparent
+  );
+
+  /* Navbar */
+  --ifm-navbar-height: 4rem;
+  --ifm-navbar-item-padding-vertical: 0.2rem;
+  --ifm-navbar-item-padding-horizontal: 0.65rem;
+  --ifm-navbar-background-color: var(--ifm-background-surface-color);
+  --ifm-navbar-link-color: var(--ifm-color-content-secondary);
+  --ifm-navbar-link-hover-color: var(--docs-ink);
+
+  /* Text and border colors shared by the navbar, footer, and cards. */
+  --docs-ink: #0c1043;
+  --docs-muted: #6b7280;
+  --docs-line: #e5e7eb;
+  --docs-line-strong: #d1d5db;
+  --docs-surface-subtle: #f7f8fc;
+  /* Space between the sidebar's line and the content of a doc page. */
+  --docs-page-gutter: 2rem;
+  --docs-navbar-line: rgba(0, 0, 0, 0.05);
+
+  /* Sidebar (left nav) */
+  --ifm-menu-color: #5b6474;
+  --ifm-menu-color-active: #0950c3;
+  /* Do not highlight expanded/selected section rows */
+  --ifm-menu-color-background-active: transparent;
+  --ifm-menu-color-background-hover: transparent;
+  --ifm-menu-link-padding-vertical: 0.35rem;
+  --ifm-menu-link-padding-horizontal: 0.65rem;
 }
 
-/* For readability concerns, you should choose a lighter palette in dark mode. */
-[data-theme='dark'] {
+/*------------------------------------------------------------------------------
+ * Design tokens — dark theme
+ *----------------------------------------------------------------------------*/
+
+/* `html` is needed to outrank Infima's own dark theme values. */
+html[data-theme='dark'] {
   --ifm-color-primary: #99c0ff;
   --ifm-color-primary-dark: #70a7ff;
   --ifm-color-primary-darker: #5c9aff;
   --ifm-color-primary-darkest: #1f74ff;
   --ifm-color-primary-light: #c2d9ff;
   --ifm-color-primary-lighter: #d6e6ff;
-  --ifm-color-primary-lightest: #ffffff;;
-}
-
-.docusaurus-highlight-code-line {
-  background-color: rgba(0, 0, 0, 0.1);
-  display: block;
-  margin: 0 calc(-1 * var(--ifm-pre-padding));
-  padding: 0 var(--ifm-pre-padding);
-}
-
-[data-theme='dark'] .docusaurus-highlight-code-line {
-  background-color: rgba(0, 0, 0, 0.3);
-}
-
-/*------------------------------------------------------------------------------
- * Menu bar, copied from docs.serverpod.dev (serverpod/serverpod_docs,
- * src/css/custom.css: the navbar design tokens and the "Navbar" sections), so
- * both docs sites share one menu bar. Keep the two in step.
- *----------------------------------------------------------------------------*/
-
-:root {
-  --ifm-navbar-height: 4rem;
-  --ifm-navbar-item-padding-vertical: 0.2rem;
-  --ifm-navbar-item-padding-horizontal: 0.65rem;
-  --ifm-navbar-background-color: var(--ifm-background-surface-color);
-  --ifm-navbar-link-color: #5b6474;
-  --ifm-navbar-link-hover-color: var(--docs-ink);
-
-  --docs-ink: #0c1043;
-  --docs-muted: #6b7280;
-  --docs-line: #e5e7eb;
-  --docs-line-strong: #d1d5db;
-  --docs-surface-subtle: #f7f8fc;
-  --docs-navbar-line: rgba(0, 0, 0, 0.05);
-}
-
-/* `html` is needed to outrank Infima's own dark theme values. */
-html[data-theme='dark'] {
-  --ifm-navbar-link-color: #b8bfce;
+  --ifm-color-primary-lightest: #ffffff;
+  --ifm-heading-color: #dfe3f0;
+  --ifm-color-content: #dfe3f0;
+  --ifm-color-content-secondary: #b8bfce;
+  --ifm-heading-font-weight: 600;
+  --ifm-menu-color: rgba(255, 255, 255, 0.72);
+  --ifm-menu-color-active: #99c0ff;
+  --ifm-menu-color-background-active: transparent;
+  --ifm-menu-color-background-hover: transparent;
 
   --docs-ink: #f3f5fb;
   --docs-muted: #9aa3b5;
@@ -70,6 +121,22 @@ html[data-theme='dark'] {
   --docs-line-strong: rgba(255, 255, 255, 0.24);
   --docs-surface-subtle: #2d2e31;
   --docs-navbar-line: rgba(255, 255, 255, 0.05);
+}
+
+/*------------------------------------------------------------------------------
+ * Base typography
+ *----------------------------------------------------------------------------*/
+
+body {
+  font-family: var(--ifm-font-family-base);
+}
+
+code,
+pre,
+kbd,
+samp {
+  font-family: var(--ifm-code-font-family);
+  font-weight: 500;
 }
 
 /*------------------------------------------------------------------------------
@@ -210,15 +277,366 @@ a.navbar__link svg use[href="#theme-svg-external-link"] {
   }
 }
 
+/*------------------------------------------------------------------------------
+ * Sidebar — link sizing, hover, active, collapsible
+ *----------------------------------------------------------------------------*/
 
-/*
- * The sidebar version picker (src/components/SidebarVersionPicker) already
- * shows the version on desktop, so the badge above the page title is hidden
- * there. On narrow screens the picker is inside the menu, so the badge stays.
- * Copied from docs.serverpod.dev.
- */
+.menu__link {
+  line-height: 1.3;
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.menu__link--active {
+  font-weight: 500;
+  background: none !important;
+  background-color: transparent !important;
+}
+
+.menu__link:hover {
+  background: none !important;
+  text-decoration: none !important;
+}
+
+.menu__link--active:hover {
+  background: none !important;
+  color: var(--ifm-menu-color-active) !important;
+}
+
+.menu__list-item-collapsible:hover {
+  background: none !important;
+}
+
+.menu__list-item-collapsible--active {
+  background: none !important;
+}
+
+.menu__link--active:not(.menu__link--sublist) {
+  background-color: transparent !important;
+  background: none !important;
+}
+
+/* Remove Infima/Docusaurus blue “selected section” backgrounds in mobile drawer */
+.navbar-sidebar .menu__list-item-collapsible,
+.navbar-sidebar .menu__link,
+.navbar-sidebar .menu__caret,
+.navbar-sidebar .menu__link--active {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+.navbar-sidebar .menu__list-item-collapsible:hover,
+.navbar-sidebar .menu__link:hover,
+.navbar-sidebar .menu__caret:hover,
+.navbar-sidebar .menu__list-item-collapsible--active {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+.navbar-sidebar .menu__link--active:not(.menu__link--sublist),
+.navbar-sidebar .menu__link--active:not(.menu__link--sublist):hover {
+  color: var(--ifm-menu-color-active) !important;
+}
+
 @media (min-width: 997px) {
+  /*
+   * The sidebar picker already shows the version on desktop, so the badge
+   * above the page title is hidden there. On narrow screens the picker is
+   * inside the menu, so the badge stays.
+   */
   .theme-doc-version-badge {
     display: none;
+  }
+}
+
+/*------------------------------------------------------------------------------
+ * Sidebar — expandable chevron (~65% of default)
+ *----------------------------------------------------------------------------*/
+
+.menu__list-item-collapsible .menu__link--sublist-caret:after {
+  min-width: 0.8125rem !important;
+  width: 0.8125rem !important;
+  height: 0.8125rem !important;
+  margin-inline-end: 6px !important;
+  background: var(--ifm-menu-link-sublist-icon) 50% / 1.3rem 1.3rem !important;
+}
+
+.menu__list-item-collapsible .menu__caret:before {
+  width: 0.8125rem !important;
+  height: 0.8125rem !important;
+  background: var(--ifm-menu-link-sublist-icon) 50% / 1.3rem 1.3rem !important;
+}
+
+/*------------------------------------------------------------------------------
+ * Markdown — heading sizes (override theme so :root --ifm-h* vars apply)
+ *----------------------------------------------------------------------------*/
+
+.markdown h1:first-child {
+  --ifm-h1-font-size: 1.85rem !important;
+  /* Version tag above first H1 */
+  margin-top: 0.75rem !important;
+}
+
+.markdown > h2 {
+  --ifm-h2-font-size: 1.3rem !important;
+}
+
+.markdown > h3 {
+  --ifm-h3-font-size: 1.2rem !important;
+}
+
+/*------------------------------------------------------------------------------
+ * Feature cards on the introduction page (src/components/DocFeatureCards):
+ * the landing-cards of docs.serverpod.dev, without links.
+ *----------------------------------------------------------------------------*/
+
+.landing-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.5rem;
+}
+
+.landing-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--ifm-background-surface-color);
+  border: 1px solid var(--docs-line);
+  border-radius: 12px;
+  padding: 1.5rem;
+}
+
+/* Lucide icons drawn as masks, so they take the link color in both themes. */
+.landing-card::before {
+  content: '';
+  width: 1.5rem;
+  height: 1.5rem;
+  background: var(--ifm-link-color);
+  -webkit-mask: var(--landing-icon) center / contain no-repeat;
+  mask: var(--landing-icon) center / contain no-repeat;
+}
+
+.landing-icon-flask-conical {
+  --landing-icon: url('/img/landing/icon-flask-conical.svg');
+}
+
+.landing-icon-layers {
+  --landing-icon: url('/img/landing/icon-layers.svg');
+}
+
+.landing-icon-lock {
+  --landing-icon: url('/img/landing/icon-lock.svg');
+}
+
+.landing-icon-plug {
+  --landing-icon: url('/img/landing/icon-plug.svg');
+}
+
+.landing-icon-refresh-cw {
+  --landing-icon: url('/img/landing/icon-refresh-cw.svg');
+}
+
+.landing-icon-terminal {
+  --landing-icon: url('/img/landing/icon-terminal.svg');
+}
+
+.landing-icon-zap {
+  --landing-icon: url('/img/landing/icon-zap.svg');
+}
+
+.landing-card h3 {
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1.4;
+  margin: 1rem 0 0;
+}
+
+.landing-card p {
+  line-height: 1.5;
+  color: var(--ifm-color-content-secondary);
+  margin: 0.375rem 0 0;
+}
+
+@media (max-width: 1199px) {
+  .landing-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .landing-cards {
+    grid-template-columns: 1fr;
+    gap: 1rem;
+  }
+}
+
+/*------------------------------------------------------------------------------
+ * Docs — table of contents
+ *
+ * Unlike docs.serverpod.dev, the collapsible “On this page” box stays visible
+ * on narrow screens: the reference pages are long, and it is the only list of
+ * a page's sections there.
+ *----------------------------------------------------------------------------*/
+
+/*------------------------------------------------------------------------------
+ * Code — line highlight (Docusaurus)
+ *----------------------------------------------------------------------------*/
+
+.docusaurus-highlight-code-line {
+  background-color: rgba(0, 0, 0, 0.1);
+  display: block;
+  margin: 0 calc(-1 * var(--ifm-pre-padding));
+  padding: 0 var(--ifm-pre-padding);
+}
+
+[data-theme='dark'] .docusaurus-highlight-code-line {
+  background-color: rgba(0, 0, 0, 0.3);
+}
+
+/*------------------------------------------------------------------------------
+ * Sidebar — icon slot (::before) and variables
+ *
+ * Set --sidebar-icon-mask and --sidebar-icon-color on the sidebar <li> via
+ * sidebar_class_name (docs) or _category_.json className (categories).
+ *----------------------------------------------------------------------------*/
+
+.theme-doc-sidebar-menu .menu__link {
+  --sidebar-icon-size: 1.0rem;
+  --sidebar-icon-gap: 0.6rem;
+  /* Default: no icon (stops parent <li> icons leaking into nested items) */
+  --sidebar-icon-mask: none;
+  --sidebar-icon-color: transparent;
+
+  display: flex;
+  align-items: center;
+  gap: var(--sidebar-icon-gap);
+}
+
+.theme-doc-sidebar-menu .menu__link::before {
+  content: '';
+  width: var(--sidebar-icon-size);
+  height: var(--sidebar-icon-size);
+  flex: 0 0 var(--sidebar-icon-size);
+
+  background-color: var(--sidebar-icon-color, transparent);
+
+  -webkit-mask-image: var(--sidebar-icon-mask, none);
+  -webkit-mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  -webkit-mask-size: contain;
+
+  mask-image: var(--sidebar-icon-mask, none);
+  mask-repeat: no-repeat;
+  mask-position: center;
+  mask-size: contain;
+}
+
+/*------------------------------------------------------------------------------
+ * Sidebar — per-item icon masks
+ *----------------------------------------------------------------------------*/
+
+.theme-doc-sidebar-menu .sidebar-icon-installation .menu__link {
+  --sidebar-icon-mask: url('/img/sidebar-icon-package.svg');
+  --sidebar-icon-color: currentColor;
+}
+
+.theme-doc-sidebar-menu .sidebar-icon-quickstart .menu__link {
+  --sidebar-icon-mask: url('/img/sidebar-icon-zap.svg');
+  --sidebar-icon-color: currentColor;
+}
+
+.theme-doc-sidebar-menu .sidebar-icon-introduction .menu__link {
+  --sidebar-icon-mask: url('/img/sidebar-icon-introduction.svg');
+  --sidebar-icon-color: currentColor;
+}
+
+.theme-doc-sidebar-menu .sidebar-icon-getting-started > div.menu__list-item-collapsible > a.menu__link--sublist {
+  --sidebar-icon-mask: url('/img/sidebar-icon-sprout.svg');
+  --sidebar-icon-color: currentColor;
+}
+
+.theme-doc-sidebar-menu .sidebar-icon-reference > div.menu__list-item-collapsible > a.menu__link--sublist {
+  --sidebar-icon-mask: url('/img/sidebar-icon-book-marked.svg');
+  --sidebar-icon-color: currentColor;
+}
+
+.theme-doc-sidebar-menu .sidebar-icon-migration .menu__link {
+  --sidebar-icon-mask: url('/img/sidebar-icon-repeat-2.svg');
+  --sidebar-icon-color: currentColor;
+}
+
+/*------------------------------------------------------------------------------
+ * Admonitions (:::note, :::tip, …)
+ *----------------------------------------------------------------------------*/
+
+/* Lucide stroke icons: theme sets fill on SVG */
+.alert span[class*='admonitionIcon'] svg {
+  fill: none !important;
+  stroke: currentColor !important;
+  color: var(--ifm-alert-foreground-color) !important;
+  width: 1rem !important;
+  height: 1rem !important;
+}
+
+.alert [class*='admonitionHeading'] {
+  font-size: 0.7rem !important;
+  opacity: 0.85 !important;
+}
+
+.alert {
+  --ifm-alert-border-left-width: 1px !important;
+  --ifm-alert-border-width: 1px !important;
+  box-shadow: none !important;
+  border-color: color-mix(in srgb, var(--ifm-alert-border-color) 30%, transparent) !important;
+}
+
+/*------------------------------------------------------------------------------
+ * Markdown — fenced blocks and inline code
+ *----------------------------------------------------------------------------*/
+
+.theme-doc-markdown .theme-code-block,
+.theme-doc-markdown pre[class*='language-'] {
+  box-shadow: none !important;
+}
+
+.theme-doc-markdown .theme-code-block {
+  border: none !important;
+  outline: 1px solid var(--docs-code-border-color) !important;
+  outline-offset: -1px;
+}
+
+.theme-doc-markdown code:not([class*='language-']) {
+  box-shadow: none !important;
+  border: 1px solid var(--docs-code-border-color) !important;
+  border-width: 1px !important;
+}
+
+/*------------------------------------------------------------------------------
+ * Footer
+ *----------------------------------------------------------------------------*/
+
+.footer {
+  --ifm-footer-background-color: var(--ifm-background-color);
+  --ifm-footer-color: var(--docs-muted);
+  --ifm-footer-link-color: var(--docs-muted);
+  --ifm-footer-title-color: var(--docs-ink);
+  border-top: 1px solid var(--docs-line);
+}
+
+/*------------------------------------------------------------------------------
+ * Doc page gutter — on desktop, every doc page starts the same distance
+ * from the sidebar's line.
+ *----------------------------------------------------------------------------*/
+
+@media (min-width: 997px) {
+  [class*='docMainContainer'] > .container {
+    padding-left: var(--docs-page-gutter);
+    padding-right: var(--docs-page-gutter);
+  }
+}
+
+/* The gutter is wider when the window has room for it. */
+@media (min-width: 1280px) {
+  :root {
+    --docs-page-gutter: 3rem;
   }
 }

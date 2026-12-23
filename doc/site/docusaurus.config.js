@@ -132,7 +132,6 @@ const config = {
         ],
       },
       footer: {
-        style: 'dark',
         copyright: `Copyright © ${new Date().getFullYear()} Serverpod authors.`,
       },
       prism: {

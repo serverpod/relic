@@ -1,6 +1,7 @@
 ---
 sidebar_position: 3
-sidebar_label: ✈️ Migration from Shelf
+sidebar_label: Migration from Shelf
+sidebar_class_name: sidebar-icon-migration
 ---
 
 # Migration from Shelf

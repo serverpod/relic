@@ -1,6 +1,7 @@
 ---
 sidebar_position: 2
-sidebar_label: 👋 Hello world
+sidebar_label: Hello world
+sidebar_class_name: sidebar-icon-quickstart
 ---
 
 # Hello world
